@@ -12,7 +12,7 @@ One download. One launch. Straight to the bench.
 
 [![License: MIT](https://img.shields.io/github/license/e2sy/arcode-opensource?color=blue)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/e2sy/arcode-opensource?label=release&color=success)](https://github.com/e2sy/arcode-opensource/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%26%20arm64-0078D6)](#download)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux%20x64%20%26%20arm64%20%7C%20Termux-0078D6)](#download)
 [![Electron](https://img.shields.io/badge/Electron-44.9.1-47848F)](https://www.electronjs.org/)
 [![CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/ci.yml?label=ci)](https://github.com/e2sy/arcode-opensource/actions/workflows/ci.yml)
 [![Linux CI](https://img.shields.io/github/actions/workflow/status/e2sy/arcode-opensource/linux.yml?label=linux)](https://github.com/e2sy/arcode-opensource/actions/workflows/linux.yml)
@@ -29,7 +29,7 @@ One download. One launch. Straight to the bench.
 ## The short version
 
 Arcode is a desktop workspace for code and AI sessions: an Electron shell around
-the open-source [OpenCode](https://github.com/sst/opencode) engine, bundled with
+the open-source [OpenCode](https://github.com/anomalyco/opencode) engine, bundled with
 a real terminal, document previews, a diff viewer, 25 themes and offline
 helpers — so it runs cold on a clean machine, with no Node.js installed.
 
@@ -45,7 +45,7 @@ readable, build reproducible.
 | Keys in tree | Ed25519 pair + license DB | None |
 | Installer | Gated | Plain per-user installer, no admin |
 | Egress prefix | Hardcoded — 404 on mismatch | Self-healing `/_arcodeapp/*` fallback |
-| Platforms | Windows x64 | Windows x64 · Linux x64 & arm64 |
+| Platforms | Windows x64 | Windows x64 · Linux x64 & arm64 · Termux terminal build |
 
 ### Automatic limit reset
 
@@ -88,6 +88,16 @@ session workspace, `Connected` model handshake and a streamed reply.*
 
 ## What's new
 
+### Termux — terminal-only engine from source
+
+Android arm64 gets the upstream engine and nothing else: no Electron, no
+installer, and no `$PREFIX` install that would overwrite the running `opencode`.
+
+- **[`scripts/build-termux.sh`](scripts/build-termux.sh)** clones `anomalyco/opencode` (default `v2.6.7`), applies [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch), runs `bun install --ignore-scripts`, and compiles the standalone `android-arm64` engine with Bun — no Rust toolchain.
+- **[`launcher/termux/arcode`](launcher/termux/arcode)** runs the staged engine from `build/termux/arcode/bin/` with its own XDG state root (`~/.local/share/arcode-termux`) and background autoupdate disabled, so the live opencode config, service and database are untouched.
+- **[`scripts/verify-termux.sh`](scripts/verify-termux.sh)** checks the staged tree: ELF aarch64 header, launcher isolation, version match, bridge syntax and a smoke run.
+- Docs: [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md), [`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md).
+
 ### Linux — a first-class portable tree
 
 Not a wrapper, not "download Electron yourself". The Linux build ships the same
@@ -115,6 +125,10 @@ Same shell, same bridge routes, different engine packaging.
 | Bundled helpers | Tor, WireProxy, curl-impersonate | WireProxy and curl-impersonate via `scripts/fetch-deps.mjs`; Tor from the distro |
 | Freebuff engine | `freebuff/` auxiliary engine | not shipped (no Linux build) |
 
+Termux is terminal-only: it runs the upstream `anomalyco/opencode` engine from
+source instead of the Electron shell, so the desktop feature rows above do not
+apply there. The local egress bridge and standalone backend still work.
+
 ### The engine finds itself
 
 No more `spawn .../opencode-cli ENOENT`. **[`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs)**
@@ -122,32 +136,39 @@ resolves the Linux engine from the first source that answers:
 
 1. `--from <file>` — explicit binary
 2. `vendor/opencode-cli-linux-<arch>` — hand-placed binary
-3. npm `opencode-linux-<arch>` — official build, integrity checked
-4. [`sst/opencode`](https://github.com/sst/opencode) release asset — fallback
+3. [`anomalyco/opencode`](https://github.com/anomalyco/opencode) GitHub release asset `opencode-linux-<arch>[-baseline][-musl].tar.gz` — current v2.x build, checksummed against `SHA256SUMS`
+4. npm `opencode-linux-<arch>` — legacy fallback (registry stopped at 1.19.6)
 
 It writes `opencode-cli`, `.version` and `.hash` next to each other, and
 `build-linux.sh` fails instead of producing a tree that dies on first session.
+On Termux/Android the resolver stops with a pointer to `scripts/build-termux.sh`
+because upstream publishes no Android asset; `--from` still works.
 
 ### Stock-engine service shim (issue #5)
 
 The desktop shell starts its backend with `opencode serve --service` and waits
-for a `service.json` registration. Only the fork CLI implements that contract.
-The published npm engine (`opencode-linux-x64` 1.19.6) has plain `serve` — given
-`--service`, it prints help text and exits 1.
+for a `service.json` registration. Upstream 2.x implements that contract; the
+legacy npm engine (`opencode-linux-x64` 1.19.6) has plain `serve` only — handed
+`--service` it prints help text and exits 1.
 
 **[`packaging/stock-engine-service.js`](packaging/stock-engine-service.js)** is
-the compat module. The patcher checks the staged engine for `--service` and
-swaps it into the service chunk when the flag is absent:
+the compat module. The patcher keeps the fork client on Windows and installs the
+shim on Linux trees so the local egress bridge owns the advertised URL, even for
+2.x engines that accept `--service`:
 
 | Engine in `resources/` | Result |
 | --- | --- |
-| accepts `--service` (fork CLI) | fork client kept — Windows tree untouched |
-| no `--service` (npm build) | shim installed: `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| accepts `--service` (fork CLI, Windows) | fork client kept — Windows tree untouched |
+| Linux staged tree (stock 1.19 or upstream 2.x) | shim installed: `serve --hostname 127.0.0.1 --port 0`, URL and generated password read from stdout, recorded in `service.json` |
 | absent | patch state `no-engine`; build fails with the fetch command |
 
 The shim keeps the module surface the shell imports (`Service`, `discover`,
-`ensure`, `stop`, `headers`, `fallback`) and reuses a service by pid +
-reachability instead of the fork-only `/api/info` probe.
+`ensure`, `stop`, `headers`, `fallback`), reuses a service by pid + reachability
+instead of the fork-only `/api/info` probe, and captures the random server
+password upstream 2.x prints so `headers()` can send Basic auth. The bridge does
+the same on the normal path, and its engine-mode state defaults to
+`~/.local/state/arcode-backend/engine.json` so it cannot collide with a native
+`service.json` registration.
 
 ```bash
 node scripts/apply-opensource-patch.mjs build/linux/arcode            # detect + install
@@ -156,9 +177,9 @@ node scripts/test-service-shim.mjs                                    # detectio
 ```
 
 [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) covers
-detection, idempotence, discovery (dead pid, unreachable URL, live service) and
-spawn/stop against a stub engine; `verify-linux.sh` fails the build on any
-engine/chunk mismatch.
+detection, idempotence, discovery (dead pid, unreachable URL, live service),
+spawn/stop and generated-password capture against a stub engine;
+`verify-linux.sh` fails the build on any engine/chunk mismatch.
 
 ### The build checks everything
 
@@ -283,6 +304,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-release.ps1
 Release archive rather than git. Extract the portable zip into `app/` first.
 More: [`docs/BUILDING.md`](docs/BUILDING.md).
 
+### Termux (Android arm64, terminal-only)
+
+Requirements: Termux arm64 with Node.js 22+, Bun 1.4.x, git and the usual clang /
+make / python3 toolchain. No Rust and no Electron.
+
+```bash
+# from a clone of this repository
+bash scripts/build-termux.sh                 # compile anomalyco/opencode v2.6.7 for android-arm64
+./build/termux/arcode/bin/arcode             # run the staged engine; nothing is installed into $PREFIX
+bash scripts/verify-termux.sh --app build/termux/arcode
+```
+
+The launcher keeps config, data, state and cache under
+`~/.local/share/arcode-termux` and disables background autoupdate by default,
+so the live `opencode` package keeps its own state. Set
+`ARCODE_TERMUX_SHARE_OPENCODE=1` to reuse the normal opencode directories.
+Details: [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md) and
+[`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md).
+
 ### Verify it yourself
 
 ```powershell
@@ -298,7 +338,12 @@ bash scripts/verify-linux.sh                                  # source tree
 bash scripts/verify-linux.sh --app build/linux/arcode         # staged tree
 node scripts/check-repo.mjs
 node scripts/test-service-shim.mjs
+node scripts/test-egress-bridge.mjs
 node scripts/apply-opensource-patch.mjs src/desktop --check
+
+# Termux (terminal-only tree)
+bash scripts/build-termux.sh
+bash scripts/verify-termux.sh --app build/termux/arcode
 ```
 
 Expected tail:
@@ -341,11 +386,11 @@ arcode/
 | Layer | Technology |
 | --- | --- |
 | Shell | Electron 44.9.1 (Chromium), contextBridge preload |
-| Engine | OpenCode CLI (MIT) — fork build on Windows, stock npm `opencode-linux-<arch>` 1.19.6 on Linux via service shim |
+| Engine | OpenCode CLI (MIT) — fork build on Windows, upstream `anomalyco/opencode` v2.x release (or legacy npm 1.19.6) on Linux via service shim, source build v2.6.7 on Termux |
 | Terminal | `ghostty-web` + `@lydell/node-pty` 1.2.0-beta.12 |
 | Previews | Bundled WebAssembly for `.docx`, `.xlsx`, `.pptx` |
 | Runtime deps | `@zip.js/zip.js`, `ffi-rs`, `electron-context-menu`, `electron-log`, `electron-updater`, `lighthouse` |
-| Build | Node.js ≥22, npm, bash (Linux) / PowerShell 5.1 (Windows), Inno Setup 6 optional |
+| Build | Node.js ≥22, npm, bash (Linux) / PowerShell 5.1 (Windows), Bun 1.4 + clang (Termux), Inno Setup 6 optional |
 | License | MIT |
 
 ---
@@ -370,6 +415,8 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | [`docs/PATCHING.md`](docs/PATCHING.md) | Every anchor the patch changes, and why |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Windows build from scratch |
 | [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md) | Linux build, engine contract, launcher flags, troubleshooting |
+| [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md) | Termux terminal-only build from upstream source, launcher isolation, egress backend |
+| [`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md) | Gap audit vs `anomalyco/opencode` and every patch applied |
 | [`docs/INSTALL-LINUX.md`](docs/INSTALL-LINUX.md) | Rootless and system-wide install |
 | [`docs/RELEASING.md`](docs/RELEASING.md) | Release checklist and artifacts |
 | [`docs/SECURITY-MODEL.md`](docs/SECURITY-MODEL.md) | Trust boundaries and what runs with which rights |
@@ -389,13 +436,14 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | [`src/desktop/`](src/desktop/package.json) | Readable app source + bundled assets |
 | [`scripts/apply-opensource-patch.mjs`](scripts/apply-opensource-patch.mjs) | Gate removal + stock-engine shim installer |
 | [`scripts/check-repo.mjs`](scripts/check-repo.mjs) | Repository health checks |
-| [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → npm → GitHub) |
+| [`scripts/fetch-engine.mjs`](scripts/fetch-engine.mjs) | Linux engine resolver (vendor → GitHub → legacy npm) |
 | [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) | Service-shim contract tests |
 | [`scripts/verify.ps1`](scripts/verify.ps1) · [`scripts/verify-linux.sh`](scripts/verify-linux.sh) | Runtime verification |
-| [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) | Full builds |
+| [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) · [`scripts/build-termux.sh`](scripts/build-termux.sh) | Full builds |
+| [`scripts/verify-termux.sh`](scripts/verify-termux.sh) · [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch) | Termux tree verification and upstream Android build patch |
 | [`scripts/package-release.ps1`](scripts/package-release.ps1) · [`scripts/package-release-linux.sh`](scripts/package-release-linux.sh) | Release artifacts |
 | [`packaging/stock-engine-service.js`](packaging/stock-engine-service.js) | Stock-engine service shim |
-| [`launcher/linux/arcode`](launcher/linux/arcode) | POSIX launcher |
+| [`launcher/linux/arcode`](launcher/linux/arcode) · [`launcher/termux/arcode`](launcher/termux/arcode) | POSIX launchers (desktop and Termux) |
 | [`installer/`](installer/linux/install.sh) | Inno Setup definition + Linux installer, `.desktop`, AppStream |
 | [`.github/workflows/`](.github/workflows/linux.yml) | `ci.yml` + `linux.yml` |
 | [`docs/`](docs/BUILDING-LINUX.md) | Documentation and assets |
@@ -423,6 +471,12 @@ No. Electron and the engine ship inside the app folder.
 **Does it work on Linux?**
 Yes — x64 and arm64, portable tree, rootless installer, `.desktop` + AppStream
 entry, and CI builds the tarball. See [`docs/BUILDING-LINUX.md`](docs/BUILDING-LINUX.md).
+
+**Does it work on Termux / Android?**
+Yes, terminal-only: `scripts/build-termux.sh` compiles upstream
+`anomalyco/opencode` v2.6.7 from source for android-arm64 and stages it under
+`build/termux/arcode`, without installing into `$PREFIX` or touching the live
+`opencode`. See [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md).
 
 **What about macOS?**
 Not shipped. The renderer is browser tech, so a future port is mostly packaging

@@ -10,9 +10,11 @@
 //   - every other request (including SSE streams) is proxied to the engine
 //
 // One bridge per state file. STARTING A SECOND BRIDGE FOR THE SAME
-// service.json is rejected and reuses the running instance, so repeated
+// state file is rejected and reuses the running instance, so repeated
 // window or service starts cannot fan out into hundreds of engine processes.
-// The engine child is reaped when the bridge exits.
+// The engine child is reaped when the bridge exits. Engine-mode state defaults
+// to ~/.local/state/arcode-backend/engine.json, away from the native opencode
+// service.json registration.
 //
 // It also owns the IP rotation methods: Cloudflare WARP (WireGuard-first with
 // proxy-mode recovery for the "Connecting... 26%" / MASQUE failure), Tor,
@@ -22,7 +24,7 @@
 //
 // Zero dependencies. Runs under Node 22+ or Electron with ELECTRON_RUN_AS_NODE=1.
 // Usage:
-//   node packaging/egress-bridge.mjs --engine <path> --state <service.json>
+//   node packaging/egress-bridge.mjs --engine <path> --state <engine.json>
 
 import http from 'node:http'
 import https from 'node:https'
@@ -142,7 +144,7 @@ function normalizeUsageConfig(raw) {
 }
 
 function usageLedgerPath(serviceFile) {
-  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), USAGE_LEDGER_ENTRY)
+  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'arcode-backend', 'engine.json')), USAGE_LEDGER_ENTRY)
 }
 
 function usageDayKey(now, resetHour) {
@@ -484,9 +486,12 @@ export function resolveBackendRuntime(opts) {
     profiles[activeProfile.name] = activeProfile
   }
 
+  // Engine mode is a standalone terminal backend; keep its state out of the
+  // native opencode state directory, where `service.json` belongs to a
+  // channel-managed `opencode serve --service` registration.
   const defaultState = activeProfile.mode === 'upstream'
     ? path.join(os.homedir(), '.local', 'state', 'arcode-backend', 'service.json')
-    : path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')
+    : path.join(os.homedir(), '.local', 'state', 'arcode-backend', 'engine.json')
   const stateFile = opts.state ?? process.env.ARCODE_BACKEND_STATE ?? fileCfg.state ?? defaultState
 
   return {
@@ -505,7 +510,7 @@ function repoRoot() {
 }
 
 function configPath(serviceFile) {
-  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'opencode', 'service.json')), 'arcode-egress.json')
+  return path.join(path.dirname(serviceFile ?? path.join(os.homedir(), '.local', 'state', 'arcode-backend', 'engine.json')), 'arcode-egress.json')
 }
 
 function firstExisting(candidates) {
@@ -1503,10 +1508,15 @@ function normalizeSkillPayload(parsed) {
   return isArray ? data : { ...parsed, data }
 }
 
-// The fork engine generates a random server password when none is supplied
-// and prints it on stdout; every /api/* request must carry it as Basic auth
-// (username `opencode`). The stock engine prints nothing and needs no auth.
+// Upstream 2.x engines generate a random server password when none is supplied
+// via OPENCODE_SERVER_PASSWORD and print it on stdout; every /api/* request
+// must carry it as Basic auth (username `opencode`). The legacy 1.19 stock
+// engine prints nothing and needs no auth.
 const ENGINE_PASSWORD_PATTERN = /server password\s+(\S+)/i
+
+function stripAnsi(text) {
+  return String(text).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+}
 
 function engineBasicAuth(password) {
   if (!password) return null
@@ -1740,12 +1750,77 @@ async function compatApiResponse(method, url, upstreamUrl, authHeader) {
     }
   }
 
-  if (verb === 'DELETE') return { status: 204, body: null }
+  if (verb === 'DELETE') {
+    if (isCompatDeleteRoute(pathname)) return { status: 204, body: null }
+    return {
+      status: 404,
+      body: { _tag: 'NotFoundError', message: `Route not implemented by this engine: ${verb} ${pathname}` },
+    }
+  }
   return {
     status: 404,
     body: { _tag: 'NotFoundError', message: `Route not implemented by this engine: ${verb} ${pathname}` },
   }
 }
+
+// The renderer deletes several resource kinds that older stock engines do not
+// implement. Treat those as successful cleanup instead of masking unknown
+// DELETE paths, which should surface a real 404 to the caller.
+const COMPAT_DELETE_PATTERNS = [
+  /^\/api\/session\/[^/]+$/,
+  /^\/api\/session\/[^/]+\/revert$/,
+  /^\/api\/session\/[^/]+\/inbox\/[^/]+$/,
+  /^\/api\/session\/[^/]+\/form\/[^/]+$/,
+  /^\/api\/experimental\/session\/[^/]+\/instructions\/entries\/[^/]+$/,
+  /^\/api\/experimental\/mcp\/[^/]+$/,
+  /^\/api\/experimental\/fs\/watch$/,
+  /^\/api\/experimental\/persistent-pty\/[^/]+$/,
+  /^\/api\/experimental\/automation\/[^/]+$/,
+  /^\/api\/experimental\/artifacts\/[^/]+$/,
+  /^\/api\/experimental\/machine\/[^/]+$/,
+  /^\/api\/integration\/[^/]+\/connect\/(?:oauth|command)\/[^/]+$/,
+  /^\/api\/credential\/[^/]+$/,
+  /^\/api\/permission\/saved\/[^/]+$/,
+  /^\/api\/pty\/[^/]+$/,
+  /^\/api\/shell\/[^/]+$/,
+  /^\/api\/worktree$/,
+  /^\/api\/debug\/location$/,
+]
+
+function isCompatDeleteRoute(pathname) {
+  return COMPAT_DELETE_PATTERNS.some((pattern) => pattern.test(pathname))
+}
+
+const COMPAT_GET_ROUTES = new Set([
+  '/api/form',
+  '/api/config/shell',
+  '/api/config',
+  '/api/vcs',
+  '/api/vcs/base',
+  '/api/vcs/branch',
+  '/api/vcs/diff',
+  '/api/vcs/status',
+  '/api/mcp',
+  '/api/mcp/resource',
+  '/api/shell',
+  '/api/info',
+  '/api/experimental/usage/limits',
+  '/api/plugin',
+  '/api/plugin/gui',
+  '/api/credential',
+  '/api/debug/location',
+  '/api/model/default',
+  '/api/websearch/provider',
+  '/api/project',
+  '/api/experimental/session/stats',
+  '/api/experimental/artifacts',
+  '/api/experimental/artifacts/providers',
+  '/api/experimental/automation',
+  '/api/experimental/job',
+  '/api/experimental/machine',
+  '/api/worktree',
+  '/api/experimental/voice/models',
+])
 
 function respondCompat(res, result) {
   if (result.status === 204 || result.body === null || result.body === undefined) {
@@ -1929,6 +2004,40 @@ function proxyToEngine(req, res, upstreamUrl, body, authHeader) {
           })
         return
       }
+      // 2.x engines answer unimplemented routes with a bare 404 (no body, no
+      // content-type) rather than an HTML SPA page. Run those through the same
+      // compat layer: known fork-only routes get the expected shape, unknown
+      // routes get a structured JSON 404. Never touch 404s that carry a JSON
+      // error: those are real domain errors like SessionNotFoundError and must
+      // reach the caller unchanged.
+      const upstreamType = String(upstream.headers['content-type'] ?? '').toLowerCase()
+      if (
+        compatTarget &&
+        upstream.statusCode === 404 &&
+        !upstreamType.includes('json') &&
+        !upstreamType.includes('html')
+      ) {
+        const chunks = []
+        let size = 0
+        upstream.on('data', (chunk) => {
+          size += chunk.length
+          if (size <= MAX_COMPAT_BYTES) chunks.push(chunk)
+        })
+        upstream.on('end', () => {
+          if (size > 0) {
+            res.writeHead(upstream.statusCode, upstream.headers)
+            res.end(Buffer.concat(chunks))
+            return
+          }
+          compatApiResponse(req.method ?? 'GET', target, upstreamUrl, authHeader)
+            .then((result) => respondCompat(res, result))
+            .catch((err) => {
+              if (!res.headersSent) sendJson(res, 500, { error: `Route compat failed: ${err.message}` })
+              else res.end()
+            })
+        })
+        return
+      }
       res.writeHead(upstream.statusCode ?? 502, upstream.headers)
       upstream.pipe(res)
     },
@@ -1993,12 +2102,12 @@ async function waitEngineUrl(proc, timeoutMs = 120000) {
   let url = null
   let passwordDeadline = 0
   while (Date.now() < deadline) {
-    const tail = proc.tail()
+    const tail = stripAnsi(proc.tail())
     if (!url) {
       const match = /listening on (https?:\/\/[^\s"']+)/i.exec(tail)
       if (match) {
         url = match[1].replace(/[.,;]+$/, '')
-        // Fork engines print the generated password right after the listen
+        // 2.x engines print the generated password right after the listen
         // line; give stdout a beat to flush it before giving up on auth.
         passwordDeadline = Date.now() + 1500
       }
@@ -2008,7 +2117,7 @@ async function waitEngineUrl(proc, timeoutMs = 120000) {
       if (password) return { url, password: password[1] }
       if (Date.now() >= passwordDeadline) return { url, password: null }
     }
-    if (proc.child.exitCode !== null && proc.child.exitCode !== 0) {
+    if (proc.child.exitCode !== null) {
       throw new Error('Engine exited before listening: ' + proc.tail().trim().slice(-400))
     }
     await new Promise((r) => setTimeout(r, 25))

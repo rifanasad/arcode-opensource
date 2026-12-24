@@ -1,0 +1,35 @@
+diff --git a/packages/cli/script/build.ts b/packages/cli/script/build.ts
+index c2909eb8..5e648676 100755
+--- a/packages/cli/script/build.ts
++++ b/packages/cli/script/build.ts
+@@ -58,6 +58,7 @@ const allTargets: {
+   { os: "win32", arch: "arm64" },
+   { os: "win32", arch: "x64" },
+   { os: "win32", arch: "x64", avx2: false },
++  { os: "android", arch: "arm64" },
+ ]
+ 
+ const targets =
+@@ -177,7 +178,12 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+     name: "parcel-watcher-binding",
+     setup(build) {
+       build.onLoad({ filter: /filesystem[/\\]watcher-binding\.ts$/ }, () => ({
+-        contents: `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
++        // @parcel/watcher has no Android/Termux native build; watcher.ts catches the
++        // failed load and degrades to its non-native watcher path.
++        contents:
++          item.os === "android"
++            ? `export default () => { throw new Error("parcel-watcher-unavailable-on-android") }`
++            : `export default () => require(${JSON.stringify(parcelWatcherPackage)})`,
+         loader: "js",
+       }))
+     },
+@@ -185,7 +191,7 @@ export default { path: file, sha256: ${JSON.stringify(ripgrep.sha256)} }`
+   // The machine link's Iroh binding: this target's native package is embedded, and a target with none (Intel Macs)
+   // gets `undefined`, which the server takes as Iroh being unavailable.
+   const irohPackage =
+-    item.os === "darwin" && item.arch === "x64"
++    (item.os === "darwin" && item.arch === "x64") || item.os === "android"
+       ? undefined
+       : `@number0/iroh-${item.os}-${item.arch}${item.os === "linux" ? `-${item.abi === "musl" ? "musl" : "gnu"}` : item.os === "win32" ? "-msvc" : ""}`
+   const irohBindingPlugin: BunPlugin = {

@@ -6,6 +6,11 @@ Linux has its own toolchain: see [BUILDING-LINUX.md](BUILDING-LINUX.md)
 (`scripts/build-linux.sh`, `scripts/verify-linux.sh`,
 `scripts/package-release-linux.sh`).
 
+Termux (Android arm64, terminal-only) builds the upstream `anomalyco/opencode`
+engine from source without Electron or Rust: see
+[BUILDING-TERMUX.md](BUILDING-TERMUX.md) (`scripts/build-termux.sh`,
+`scripts/verify-termux.sh`).
+
 ## Prerequisites
 
 | Tool | Version | Needed for |

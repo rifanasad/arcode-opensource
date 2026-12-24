@@ -150,8 +150,8 @@ Resolution order:
 
 1. `--engine-from <file>` (or `--from` to the script directly)
 2. `vendor/opencode-cli-linux-<arch>`, then `vendor/opencode-cli`
-3. the npm package `opencode-linux-<arch>` (official build, integrity checked)
-4. the `sst/opencode` GitHub release asset `opencode-linux-<arch>.tar.gz`
+3. the [`anomalyco/opencode`](https://github.com/anomalyco/opencode) GitHub release asset `opencode-linux-<arch>[-baseline][-musl].tar.gz` (current v2.x, checksummed against `SHA256SUMS`)
+4. the npm package `opencode-linux-<arch>` (legacy fallback; registry stopped at 1.19.6)
 
 Writes `opencode-cli`, `opencode-cli.version` (read by the shell to discover
 the engine) and `opencode-cli.hash` (checked by `verify-linux.sh`).
@@ -159,8 +159,8 @@ the engine) and `opencode-cli.hash` (checked by `verify-linux.sh`).
 ```bash
 bash scripts/build-linux.sh --skip-engine            # opt out, app will not run sessions
 bash scripts/build-linux.sh --engine-from /usr/local/bin/opencode
-bash scripts/build-linux.sh --engine-version 1.19.6
-bash scripts/build-linux.sh --engine-source npm      # skip the vendor probe
+bash scripts/build-linux.sh --engine-version v2.6.7  # pin a GitHub release tag
+bash scripts/build-linux.sh --engine-source npm --engine-version 1.19.6  # legacy npm package
 ```
 
 Offline machines: drop a Linux build at `vendor/opencode-cli-linux-x64` (or
@@ -171,20 +171,23 @@ also seeds the binary from an `opencode` already on `PATH`, and
 ### Engine CLI contract
 
 The shell starts its backend with `opencode serve --service` and waits for a
-`service.json` registration. That contract belongs to the fork CLI. The
-published npm build (`opencode-linux-<arch>`, currently 1.19.6) has plain
-`serve` only: handed `--service` it prints its help text and exits 1, and the
-window reports `Server process exited with code 1` / `Desktop IPC handler
-failed`.
+`service.json` registration. The fork CLI implements that contract, and so does
+upstream 2.x, but the Linux tree keeps the service shim installed so the local
+egress bridge owns the advertised URL. The legacy npm build
+(`opencode-linux-<arch>`, 1.19.6) has plain `serve` only: handed `--service` it
+prints its help text and exits 1, and the window reports `Server process exited
+with code 1` / `Desktop IPC handler failed`.
 
-`scripts/apply-opensource-patch.mjs` detects which CLI sits in
+`scripts/apply-opensource-patch.mjs` inspects the CLI in
 `desktop-pkg/resources/` and swaps the service chunk for
-`packaging/stock-engine-service.js` when the flag is absent:
+`packaging/stock-engine-service.js` when needed. Upstream 2.x prints a random
+`server password` next to the listening URL; the shim and bridge capture it and
+inject Basic auth upstream.
 
 | Engine in `resources/` | Result |
 | --- | --- |
-| accepts `--service` | fork client kept untouched |
-| no `--service` (npm build) | shim installed: plain `serve --hostname 127.0.0.1 --port 0`, URL read from stdout, recorded in `service.json` |
+| accepts `--service` (fork CLI on Windows) | fork client kept untouched |
+| Linux tree (npm 1.19 or upstream 2.x) | shim installed: plain `serve --hostname 127.0.0.1 --port 0`, URL + password read from stdout, recorded in `service.json` |
 | absent | shim state reported as `no-engine`; run `scripts/fetch-engine.mjs` |
 
 The shim keeps the module surface the shell imports (`Service`, `discover`,

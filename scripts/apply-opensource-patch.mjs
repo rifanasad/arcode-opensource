@@ -99,10 +99,16 @@ function isPatched(source) {
 
 // --- engine service shim -----------------------------------------------------
 // The shell spawns `<engine> serve --service` and waits for a `service.json`
-// registration. Only the fork CLI implements that; the published CLI exits 1
-// with its help text. When the engine next to the tree has no `--service`, swap
-// the service chunk for packaging/stock-engine-service.js, which starts a plain
-// `serve` and records the same state file.
+// registration. The npm `opencode-linux-<arch>` package Arcode historically
+// staged (1.19.x) did not implement `--service`, so the service chunk is
+// swapped for packaging/stock-engine-service.js: it starts a plain `serve`
+// behind the egress bridge and records the same state file.
+//
+// Current upstream engines (anomalyco/opencode 2.x) implement `--service` and
+// write the same service.json shape, but the shim is still installed because
+// the desktop shell needs the egress bridge in front of the engine, and a
+// native `serve --service` would overwrite the bridge's registration with the
+// engine's own pid/url.
 
 function packageRoot(mainPath) {
   // <pkg>/out/main/index.js
@@ -302,6 +308,8 @@ function syntaxCheck(source, mainPath) {
 
 // --- main --------------------------------------------------------------------
 const flags = parseArgs(process.argv.slice(2))
+// --check is a report-only mode: never write the bridge/shim next to the bundle.
+if (flags.check) flags.dryRun = true
 const mainPath = resolveMain(flags.target)
 
 function emit(payload, humanLines) {

@@ -1,0 +1,54 @@
+#!/usr/bin/env sh
+# Arcode Termux launcher.
+#
+# Runs the staged upstream opencode engine for Android without touching the
+# system `opencode` package. State, config, cache and logs are kept under a
+# private XDG root by default so the live opencode service keeps its own
+# service.json and database.
+#
+# Overrides (all optional):
+#   ARCODE_TERMUX_ROOT=/path         private state root (default ~/.local/share/arcode-termux)
+#   ARCODE_TERMUX_SHARE_OPENCODE=1   use the normal ~/.config/opencode and ~/.local/share/opencode dirs
+#   ARCODE_TERMUX_ENGINE=/path       run another engine binary
+#   ARCODE_TERMUX_AUTOUPDATE=1       keep the engine's background update checks enabled
+#   OPENCODE_DISABLE_MODELS_FETCH=1  skip the remote model catalog fetch
+set -eu
+
+# Resolve this script even when it is symlinked into ~/.local/bin.
+self=$0
+while [ -L "$self" ]; do
+    link=$(readlink "$self")
+    case $link in
+        /*) self=$link ;;
+        *) self=$(dirname -- "$self")/$link ;;
+    esac
+done
+bin_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)
+root=$(CDPATH= cd -- "$bin_dir/.." && pwd)
+
+engine=${ARCODE_TERMUX_ENGINE:-$root/bin/opencode}
+if [ ! -x "$engine" ]; then
+    printf 'arcode: engine missing or not executable: %s\n' "$engine" >&2
+    printf 'arcode: rebuild with scripts/build-termux.sh\n' >&2
+    exit 78
+fi
+
+if [ "${ARCODE_TERMUX_SHARE_OPENCODE:-0}" != "1" ]; then
+    state_root=${ARCODE_TERMUX_ROOT:-${HOME:-/data/data/com.termux/files/home}/.local/share/arcode-termux}
+    : "${XDG_CONFIG_HOME:=$state_root/config}"
+    : "${XDG_DATA_HOME:=$state_root/data}"
+    : "${XDG_STATE_HOME:=$state_root/state}"
+    : "${XDG_CACHE_HOME:=$state_root/cache}"
+    export XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME
+    if [ ! -d "$state_root" ]; then
+        mkdir -p -- "$state_root" 2>/dev/null || true
+    fi
+fi
+
+# A source build must not replace itself with a release download.
+if [ "${ARCODE_TERMUX_AUTOUPDATE:-0}" != "1" ]; then
+    : "${OPENCODE_DISABLE_AUTOUPDATE:=1}"
+    export OPENCODE_DISABLE_AUTOUPDATE
+fi
+
+exec "$engine" "$@"

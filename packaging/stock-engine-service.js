@@ -4,7 +4,9 @@
 // fork-only contract: `serve --service` plus a `service.json` registration and
 // an `/api/info` health endpoint. The published OpenCode CLI (npm
 // `opencode-linux-<arch>`, `opencode-ai`) implements none of it — it exits 1
-// with the help text when handed `--service`.
+// with the help text when handed `--service`. Current upstream 2.x releases do
+// implement `--service`, but the desktop shell still uses this shim so the
+// local egress bridge owns the advertised URL instead of a native registration.
 //
 // This module keeps the shell's exported surface (`Service`, `discover`,
 // `ensure`, `stop`, `headers`, `fallback`) and implements it against the stock
@@ -16,9 +18,14 @@
 // engine does not implement) and proxies everything else to the engine. If the
 // bridge file is absent, the engine is started directly as before.
 //
+// Upstream 2.x generates a random server password when none is supplied and
+// prints it next to the listening URL. The bridge captures that password and
+// authenticates to the engine itself; the shim captures it too for the
+// bridge-less direct-start path so the shell can send Basic auth.
+//
 // Dropped relative to the fork client: service takeover/handoff between
-// versions, persistent PTY handoff, and the /api/info health probe. The stock
-// CLI has no counterpart for any of the three, so they degrade to "start once,
+// versions, persistent PTY handoff, and the /api/info health probe. Stock CLIs
+// have no counterpart for any of the three, so they degrade to "start once,
 // reuse while the pid is alive".
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
@@ -35,7 +42,12 @@ const STOP_POLL_INTERVAL_MS = 50
 const STOP_POLL_ATTEMPTS = 100
 const OUTPUT_TAIL_BYTES = 8192
 const LISTEN_PATTERN = /listening on (https?:\/\/[^\s"']+)/i
+const PASSWORD_PATTERN = /server password\s+(\S+)/i
 const BRIDGE_MARKER = 'arcode-open-source: local egress bridge'
+
+function stripAnsi(text) {
+  return String(text).replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+}
 
 function here() {
   return dirname(fileURLToPath(import.meta.url))
@@ -199,16 +211,34 @@ function startProcess(binary, args, env) {
 function waitForUrl(proc, timeoutMs) {
   return new Promise((resolve, reject) => {
     const deadline = Date.now() + timeoutMs
+    let listed
+    let passwordDeadline = 0
     const tick = () => {
       const err = proc.error()
       if (err) {
         reject(new Error(`Failed to start server: ${err.message}`))
         return
       }
-      const match = LISTEN_PATTERN.exec(proc.tail())
-      if (match) {
-        resolve(match[1].replace(/[.,;]+$/, ''))
-        return
+      const tail = stripAnsi(proc.tail())
+      if (!listed) {
+        const match = LISTEN_PATTERN.exec(tail)
+        if (match) {
+          listed = match[1].replace(/[.,;]+$/, '')
+          // 2.x prints the password on the line right after the listen line;
+          // give stdout a brief beat to flush it before accepting the URL.
+          passwordDeadline = Math.min(deadline, Date.now() + 1500)
+        }
+      }
+      if (listed) {
+        const password = PASSWORD_PATTERN.exec(tail)
+        if (password) {
+          resolve({ url: listed, password: password[1] })
+          return
+        }
+        if (Date.now() >= passwordDeadline) {
+          resolve({ url: listed, password: '' })
+          return
+        }
       }
       if (proc.closed()) {
         const tail = proc.tail().trim()
@@ -235,8 +265,10 @@ function stockArgs() {
 
 function childEnv(extra) {
   const env = { ...process.env, ...(extra ?? {}) }
-  // Never inherit a password the stock CLI would enforce: the shell only sends
-  // credentials it was handed, and it is handed none.
+  // Remove inherited credentials so upstream 2.x generates a fresh password
+  // and prints it on stdout (it stays quiet when the env var is already set).
+  // The bridge and shim capture that line; the shell never receives a secret
+  // it did not get from the recorded state file.
   delete env.OPENCODE_SERVER_PASSWORD
   delete env.OPENCODE_SERVER_USERNAME
   return env
@@ -289,10 +321,10 @@ async function ensureOnce(options = {}) {
   }
 
   const proc = startProcess(launchBinary, launchArgs, launchEnv)
-  let url
+  let started
   let reusedPid
   try {
-    url = await waitForUrl(proc, START_TIMEOUT_MS)
+    started = await waitForUrl(proc, START_TIMEOUT_MS)
     // A second bridge for the same state file prints the running instance and
     // exits; adopt that pid instead of recording the short-lived child.
     const reused = /reused pid (\d+)/.exec(proc.tail())
@@ -307,12 +339,13 @@ async function ensureOnce(options = {}) {
     throw err
   }
 
+  const { url, password } = started
   const state = {
     id: randomUUID(),
     pid: reusedPid ?? proc.child.pid,
     url,
     version,
-    password: '',
+    password,
   }
 
   try {
@@ -328,7 +361,7 @@ async function ensureOnce(options = {}) {
   }
 
   proc.release()
-  return { url, auth: { type: 'basic', username: USERNAME, password: '' } }
+  return { url, auth: { type: 'basic', username: USERNAME, password } }
 }
 
 // One ensure() at a time per process: concurrent window starts share the same

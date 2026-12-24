@@ -36,16 +36,19 @@ const REQUIRED = [
   'scripts/sign-windows.ps1', 'scripts/new-dev-cert.ps1',
   'scripts/build-linux.sh', 'scripts/verify-linux.sh',
   'scripts/package-release-linux.sh', 'scripts/fetch-engine.mjs',
-  'scripts/test-service-shim.mjs',
+  'scripts/test-service-shim.mjs', 'scripts/test-egress-bridge.mjs',
+  'scripts/build-termux.sh', 'scripts/verify-termux.sh',
   'packaging/stock-engine-service.js',
   'packaging/egress-bridge.mjs',
   'packaging/bridge-app/main.js',
   'packaging/bridge-app/package.json',
-  'launcher/linux/arcode',
+  'packaging/patches/opencode-termux.patch',
+  'launcher/linux/arcode', 'launcher/termux/arcode',
   'installer/arcode-opensource.iss',
   'installer/linux/ai.arcode.desktop', 'installer/linux/ai.arcode.desktop.metainfo.xml',
   'installer/linux/install.sh',
   'docs/ARCHITECTURE.md', 'docs/BUILDING.md', 'docs/BUILDING-LINUX.md',
+  'docs/BUILDING-TERMUX.md', 'docs/UPSTREAM-SYNC.md',
   'docs/CODE-SIGNING.md', 'docs/INSTALL-LINUX.md', 'docs/PATCHING.md', 'docs/RELEASING.md',
   'src/desktop/package.json', 'src/desktop/out/main/index.js',
   'src/desktop/out/preload/index.cjs', 'src/desktop/out/renderer/index.html',
@@ -190,7 +193,30 @@ if (fs.existsSync(rendererAssets)) {
   check('egress-route-parity', false, 'src/desktop/out/renderer/assets missing')
 }
 
-// 8. Docs sanity: no placeholder markers left behind in our own files.
+// 8. Termux source build: the Android build patch, source-build script and
+//    isolated launcher must stay wired together.
+const termuxPatch = path.join(root, 'packaging', 'patches', 'opencode-termux.patch')
+const termuxBuild = path.join(root, 'scripts', 'build-termux.sh')
+const termuxLauncher = path.join(root, 'launcher', 'termux', 'arcode')
+const termuxVerify = path.join(root, 'scripts', 'verify-termux.sh')
+const termuxParts = [
+  [termuxPatch, ['{ os: "android", arch: "arm64" }', 'parcel-watcher-unavailable-on-android', 'iroh']],
+  [termuxBuild, ['OPENCODE_TARGET=android-arm64', 'packaging/patches/opencode-termux.patch', 'bun install --ignore-scripts']],
+  [termuxLauncher, ['ARCODE_TERMUX_ROOT', 'XDG_STATE_HOME', 'OPENCODE_DISABLE_AUTOUPDATE']],
+  [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT']],
+]
+const termuxMissing = []
+for (const [file, needles] of termuxParts) {
+  if (!fs.existsSync(file)) { termuxMissing.push(`${path.basename(file)} missing`); continue }
+  const text = fs.readFileSync(file, 'utf8')
+  for (const needle of needles) {
+    if (!text.includes(needle)) termuxMissing.push(`${path.basename(file)} lacks ${needle}`)
+  }
+}
+check('termux-build', termuxMissing.length === 0,
+  termuxMissing.length ? termuxMissing.join('; ') : 'Android build patch, source build and isolated launcher wired')
+
+// 9. Docs sanity: no placeholder markers left behind in our own files.
 //    Bundled third-party assets under src/desktop/out/renderer/assets and
 //    src/desktop/resources are excluded (their vendored grammars contain
 //    TODO/FIXME markers upstream).

@@ -44,6 +44,11 @@ eval "$(node scripts/arcode-backend.mjs env --config ./arcode-backend.json --pro
 
 When you pass `--engine <path>` (with optional `--engine-args`), the backend spawns the local CLI server instead of proxying to a remote host. If an egress proxy is active (Cloudflare WARP, Tor, WireGuard via `wireproxy`, SSH dynamic tunnel, or a proxy pool entry), the backend injects `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` into the spawned process environment.
 
+In engine mode the bridge keeps its own state under
+`~/.local/state/arcode-backend/engine.json` (override with `--state`) and
+injects Basic auth to upstream 2.x engines using the random password printed on
+startup. Configure egress through the control routes below.
+
 ## Control routes and inbound authentication
 
 - `GET /health` returns backend mode, active profile, configured profile names, and egress status.

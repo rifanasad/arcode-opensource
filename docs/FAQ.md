@@ -35,6 +35,12 @@ release. Signing is wired into the build scripts — see
 **Does it need Node.js or any runtime installed?**
 No. Electron and the engine ship inside the app folder.
 
+**Does it work on Termux / Android?**
+Yes, terminal-only: `scripts/build-termux.sh` builds upstream
+`anomalyco/opencode` from source for android-arm64 and stages it under
+`build/termux/arcode` without installing into `$PREFIX`; see
+[BUILDING-TERMUX.md](BUILDING-TERMUX.md).
+
 **Does it work on Linux or macOS?**
 Linux is supported (x64 and arm64): portable tree, rootless installer,
 `.desktop` + AppStream metadata, and a CI build. See

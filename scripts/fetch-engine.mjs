@@ -8,8 +8,12 @@
 //   1. --from <file>                        explicit binary
 //   2. vendor/opencode-cli-linux-<arch>     hand-placed binary
 //   3. vendor/opencode-cli                  hand-placed binary, any name
-//   4. npm  opencode-<platform>-<arch>      registry package, official build
-//   5. github sst/opencode release asset    fallback when npm is unreachable
+//   4. github anomalyco/opencode release    official build (v2.x, current)
+//   5. npm  opencode-<platform>-<arch>      registry package (stale at 1.19.6)
+//
+// The npm packages stopped at 1.19.6 while upstream GitHub releases moved on to
+// 2.x, so GitHub is tried before npm. Termux/Android has no official asset:
+// build it from source with scripts/build-termux.sh or pass --from.
 //
 // Writes, next to the binary: opencode-cli.version (version string the shell
 // reads) and opencode-cli.hash (sha256, used by scripts/verify-linux.sh).
@@ -18,6 +22,7 @@
 //   node scripts/fetch-engine.mjs --target build/linux/arcode/desktop-pkg/resources
 //   node scripts/fetch-engine.mjs --target <dir> --arch arm64
 //   node scripts/fetch-engine.mjs --target <dir> --from /usr/local/bin/opencode
+//   node scripts/fetch-engine.mjs --target <dir> --source github --version v2.6.7
 //   node scripts/fetch-engine.mjs --target <dir> --source npm --version 1.19.6
 //   node scripts/fetch-engine.mjs --target <dir> --check     # exit 1 if absent
 //   node scripts/fetch-engine.mjs --target <dir> --dry-run
@@ -35,13 +40,22 @@ import { fileURLToPath } from 'node:url'
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ENGINE_NAME = 'opencode-cli'
 const REGISTRY = process.env.ARCODE_NPM_REGISTRY || 'https://registry.npmjs.org'
-const GH_API = 'https://api.github.com/repos/sst/opencode/releases/latest'
+const GH_REPO = 'anomalyco/opencode'
+const GH_API = `https://api.github.com/repos/${GH_REPO}/releases/latest`
 
 function usage(code = 2) {
   const text = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8')
-  const lines = text.split('\n').slice(1, 26).map((l) => l.replace(/^\/\/ ?/, ''))
+  const lines = []
+  for (const line of text.split('\n').slice(1)) {
+    if (!line.startsWith('//')) break
+    lines.push(line.replace(/^\/\/ ?/, ''))
+  }
   console.error(lines.join('\n').trim())
   process.exit(code)
+}
+
+function isAndroid() {
+  return process.platform === 'android' || Boolean(process.env.TERMUX_VERSION) || /com\.termux/.test(process.env.PREFIX ?? '')
 }
 
 function parseArgs(argv) {
@@ -106,7 +120,7 @@ function log(...args) {
 }
 
 function isMusl() {
-  if (opts.variant) return opts.variant === 'musl'
+  if (opts.variant === 'musl') return true
   try {
     if (fs.existsSync('/etc/alpine-release')) return true
   } catch {}
@@ -216,16 +230,29 @@ function extractBinary(archive, workDir, wanted) {
 function vendorCandidates() {
   return [
     path.join(repo, 'vendor', `opencode-cli-linux-${opts.arch}`),
+    path.join(repo, 'vendor', `opencode-cli-android-${opts.arch}`),
     path.join(repo, 'vendor', `opencode-cli-${opts.arch}`),
     path.join(repo, 'vendor', 'opencode-cli'),
     path.join(repo, 'app', 'desktop-pkg', 'resources', 'opencode-cli'),
   ]
 }
 
+function probeBinaryVersion(binary) {
+  try {
+    const result = spawnSync(binary, ['--version'], { encoding: 'utf8', timeout: 5000 })
+    const text = `${result.stdout || ''}${result.stderr || ''}`
+    const match = /v?(\d+\.\d+\.\d+[^\s]*)/.exec(text)
+    return match ? match[1] : ''
+  } catch {
+    return ''
+  }
+}
+
 async function resolveVendor() {
   for (const candidate of vendorCandidates()) {
     if (fs.existsSync(candidate)) {
-      return { binary: candidate, version: await readVersionHint(), origin: `vendor:${path.relative(repo, candidate)}` }
+      const version = probeBinaryVersion(candidate) || await readVersionHint()
+      return { binary: candidate, version, origin: `vendor:${path.relative(repo, candidate)}` }
     }
   }
   return null
@@ -246,6 +273,7 @@ async function readVersionHint() {
 }
 
 async function resolveNpm() {
+  if (isAndroid()) throw new Error('npm: no Android/Termux build; run scripts/build-termux.sh or pass --from')
   const tag = platformTag()
   log(`  npm: ${tag}`)
   const metaRes = await fetch(`${REGISTRY}/${tag}`, {
@@ -275,9 +303,34 @@ async function resolveNpm() {
   }
 }
 
+async function verifyGithubChecksum(work, wanted, expectedAsset, archive) {
+  if (!expectedAsset?.browser_download_url) return false
+  const sumsFile = path.join(work, 'SHA256SUMS')
+  await download(expectedAsset.browser_download_url, sumsFile, 'SHA256SUMS')
+  const lines = (await fsp.readFile(sumsFile, 'utf8')).split(/\r?\n/)
+  let expected = ''
+  for (const line of lines) {
+    const match = /^([0-9a-f]{64})\s+\*?(.+?)\s*$/i.exec(line.trim())
+    if (match && match[2].replace(/^\.\//, '') === wanted) {
+      expected = match[1].toLowerCase()
+      break
+    }
+  }
+  if (!expected) return false
+  const actual = await sha256(archive)
+  if (actual !== expected) throw new Error(`github: sha256 mismatch for ${wanted}`)
+  return true
+}
+
 async function resolveGithub() {
-  log('  github: sst/opencode latest release')
-  const res = await fetch(GH_API, {
+  if (isAndroid()) throw new Error('github: upstream publishes no Android/Termux build; run scripts/build-termux.sh or pass --from')
+  const raw = opts.version && opts.version !== 'latest' ? opts.version : ''
+  const tag = raw ? (raw.startsWith('v') ? raw : `v${raw}`) : null
+  const url = tag
+    ? `https://api.github.com/repos/${GH_REPO}/releases/tags/${encodeURIComponent(tag)}`
+    : GH_API
+  log(tag ? `  github: ${GH_REPO} ${tag}` : `  github: ${GH_REPO} latest release`)
+  const res = await fetch(url, {
     headers: {
       'user-agent': 'arcode-opensource/fetch-engine',
       accept: 'application/vnd.github+json',
@@ -285,21 +338,33 @@ async function resolveGithub() {
   })
   if (!res.ok) throw new Error(`github: HTTP ${res.status}`)
   const release = await res.json()
-  const wanted = `opencode-linux-${opts.arch}.tar.gz`
+  // Release assets: opencode-linux-<arch>[-baseline][-musl].tar.gz plus SHA256SUMS.
+  const suffix = `${opts.variant === 'baseline' ? '-baseline' : ''}${isMusl() ? '-musl' : ''}`
+  const wanted = `opencode-linux-${opts.arch}${suffix}.tar.gz`
   const asset = (release.assets || []).find((a) => a.name === wanted)
   if (!asset) throw new Error(`github: no asset named ${wanted} in ${release.tag_name}`)
+  const checksumAsset = (release.assets || []).find((a) => a.name === 'SHA256SUMS')
 
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'arcode-engine-'))
-  const archive = path.join(work, wanted)
-  await download(asset.browser_download_url, archive, wanted)
-  const binary = extractBinary(archive, work, (name) => name === 'opencode' || name === ENGINE_NAME)
-  const copy = path.join(work, ENGINE_NAME)
-  await fsp.copyFile(binary, copy)
-  return {
-    binary: copy,
-    version: String(release.tag_name || '').replace(/^v/, '') || '0.0.0-github',
-    origin: `github:${release.tag_name}`,
-    cleanup: work,
+  try {
+    const archive = path.join(work, wanted)
+    await download(asset.browser_download_url, archive, wanted)
+    const checksummed = await verifyGithubChecksum(work, wanted, checksumAsset, archive).catch((err) => {
+      throw err
+    })
+    if (!checksummed) log('  github: SHA256SUMS asset missing or has no entry; skipping checksum check')
+    const binary = extractBinary(archive, work, (name) => name === 'opencode' || name === ENGINE_NAME)
+    const copy = path.join(work, ENGINE_NAME)
+    await fsp.copyFile(binary, copy)
+    return {
+      binary: copy,
+      version: String(release.tag_name || '').replace(/^v/, '') || '0.0.0-github',
+      origin: `github:${release.tag_name}`,
+      cleanup: work,
+    }
+  } catch (err) {
+    fs.rmSync(work, { recursive: true, force: true })
+    throw err
   }
 }
 
@@ -345,7 +410,7 @@ async function main() {
     return 1
   }
 
-  log('Resolving Linux engine binary')
+  log('Resolving engine binary')
 
   let resolved = null
   const errors = []
@@ -355,7 +420,11 @@ async function main() {
       console.error(`fetch-engine: --from path does not exist: ${opts.from}`)
       return 1
     }
-    resolved = { binary: opts.from, version: await readVersionHint(), origin: `file:${opts.from}` }
+    resolved = {
+      binary: opts.from,
+      version: probeBinaryVersion(opts.from) || await readVersionHint(),
+      origin: `file:${opts.from}`,
+    }
   }
 
   if (!resolved && (opts.source === 'auto' || opts.source === 'vendor')) {
@@ -365,12 +434,14 @@ async function main() {
     })
   }
 
-  if (!resolved && (opts.source === 'auto' || opts.source === 'npm')) {
-    try {
-      resolved = await resolveNpm()
-    } catch (err) {
-      errors.push(err.message)
-    }
+  // On Termux/Android there is no upstream artifact; skip the network sources
+  // so the error is immediate and points at the source build script.
+  if (!resolved && isAndroid()) {
+    errors.push('android/Termux: no upstream build; run scripts/build-termux.sh or pass --from')
+    report({ ok: false, target: existing, errors })
+    console.error('fetch-engine: no engine binary found.')
+    for (const message of errors) console.error(`  ${message}`)
+    return 1
   }
 
   if (!resolved && (opts.source === 'auto' || opts.source === 'github')) {
@@ -381,15 +452,24 @@ async function main() {
     }
   }
 
+  if (!resolved && (opts.source === 'auto' || opts.source === 'npm')) {
+    try {
+      resolved = await resolveNpm()
+    } catch (err) {
+      errors.push(err.message)
+    }
+  }
+
   if (!resolved) {
     console.error('fetch-engine: no engine binary found.')
     for (const message of errors) console.error(`  ${message}`)
     console.error('')
-    console.error('Place a Linux build of the engine at one of:')
-    for (const candidate of vendorCandidates().slice(0, 3)) {
+    console.error('Place a build of the engine at one of:')
+    for (const candidate of vendorCandidates().slice(0, 4)) {
       console.error(`  ${path.relative(repo, candidate)}`)
     }
-    console.error('or run with network access so the npm source can be used.')
+    console.error('or run with network access so GitHub/npm can be used.')
+    if (isAndroid()) console.error('On Termux build from source instead: bash scripts/build-termux.sh')
     report({ ok: false, target: existing, errors })
     return 1
   }

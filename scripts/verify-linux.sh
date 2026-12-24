@@ -174,10 +174,12 @@ if [ -n "$app" ]; then
         if [ -z "$service_chunk" ]; then
             fail 'service chunk missing: desktop-pkg/out/main/service-*.js'
         elif grep -aq -- '--service' "$engine"; then
-            if grep -q 'serve`,`--service`' "$service_chunk"; then
+            if grep -q 'stock-engine service shim' "$service_chunk"; then
+                pass 'engine accepts --service; shim fronts it with the egress bridge'
+            elif grep -q 'serve`,`--service`' "$service_chunk"; then
                 pass 'engine accepts --service; fork service client kept'
             else
-                fail 'engine accepts --service but the chunk was replaced with the stock shim'
+                fail 'engine accepts --service but the service chunk is neither the fork client nor the shim'
             fi
         else
             if grep -q 'stock-engine service shim' "$service_chunk"; then

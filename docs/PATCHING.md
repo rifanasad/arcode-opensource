@@ -12,6 +12,18 @@ node scripts\apply-opensource-patch.mjs app
 It targets either `app/`, `src/desktop`, or a direct path to
 `desktop-pkg/out/main/index.js`. It is deterministic and idempotent.
 
+Report-only checks (no files are written, including the bridge/shim resources
+next to the bundle):
+
+```bash
+node scripts/apply-opensource-patch.mjs src/desktop --check --json
+node scripts/apply-opensource-patch.mjs src/desktop --dry-run --json
+```
+
+The Termux build does not carry this desktop bundle: it runs the upstream
+`anomalyco/opencode` engine (MIT) directly and has no Arcode license gate. See
+[BUILDING-TERMUX.md](BUILDING-TERMUX.md).
+
 ## Anchors and replacements
 
 ### 1. Menu guard removed
@@ -82,6 +94,15 @@ string for behaviour.
   no handler is registered, and the renderer already treats that as "no license
   service" (the same state the private build ran in).
 - **Antivirus / update paths unrelated to licensing.** Untouched.
+
+## Engine resources installed by the patcher
+
+Besides neutralising the gate, the patcher copies the local egress bridge
+(`packaging/egress-bridge.mjs` and `packaging/bridge-app/`) into
+`<bundle>/resources/` and, for stock engines, swaps the service chunk for
+`packaging/stock-engine-service.js`. Upstream 2.x generates a random server
+password printed after its listening URL; both the bridge and the shim capture
+it and send Basic auth. `--check` reports this state without writing anything.
 
 ## Moving to a fully de-obfuscated source tree (future work)
 

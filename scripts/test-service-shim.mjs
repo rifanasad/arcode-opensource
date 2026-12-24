@@ -171,7 +171,10 @@ if (process.platform === 'win32') {
       "const pidx = args.indexOf('--port')",
       "const port = pidx === -1 ? 0 : Number(args[pidx + 1])",
       'const server = http.createServer((req, res) => { res.writeHead(200); res.end("ok") })',
-      "server.listen(port, host, () => console.log(`opencode server listening on http://${host}:${server.address().port}`))",
+      "server.listen(port, host, () => {",
+      "  console.log(`opencode server listening on http://${host}:${server.address().port}`)",
+      "  console.log('server password shim-test-password')",
+      '})',
       '',
     ].join('\n')
     fs.writeFileSync(stub, script, { mode: 0o755 })
@@ -218,6 +221,28 @@ if (process.platform === 'win32') {
     }
     assert(!alive, `stub engine ${state.pid} still running`)
     return `pid ${state.pid} reaped`
+  })
+
+  await checkAsync('direct 2.x-style engine start captures the server password', async () => {
+    const file = path.join(root, 'direct-state', 'service.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    // Reuse the stub above, but bypass the bridge so the shim itself has to
+    // read the password line printed by the 2.x engine.
+    const endpoint = await shim.ensure({
+      file,
+      version: '2.6.7',
+      command: [path.join(root, 'stub', 'opencode-cli')],
+      bridge: false,
+    })
+    assert(endpoint.auth?.password === 'shim-test-password', `password=${JSON.stringify(endpoint.auth)}`)
+    const recorded = JSON.parse(fs.readFileSync(file, 'utf8'))
+    assert(recorded.password === 'shim-test-password', 'state password missing')
+    const headers = shim.headers(endpoint.auth)
+    assert(typeof headers?.authorization === 'string' && headers.authorization.startsWith('Basic '), 'basic auth header missing')
+    const found = await shim.discover({ file })
+    assert(found?.auth?.password === 'shim-test-password', 'discover did not return recorded password')
+    await shim.stop({ file })
+    return 'password captured + stored'
   })
 }
 

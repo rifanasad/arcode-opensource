@@ -24,6 +24,12 @@ jobs:
             sh -n "$f" 2>/dev/null || bash -n "$f"
           done
 
+      - name: Termux build scripts syntax
+        run: |
+          bash -n scripts/build-termux.sh
+          bash -n scripts/verify-termux.sh
+          sh -n launcher/termux/arcode
+
       - name: Patch tool reports the source bundle is already patched
         run: node scripts/apply-opensource-patch.mjs src/desktop --check --json
 

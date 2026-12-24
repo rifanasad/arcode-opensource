@@ -94,9 +94,10 @@ Or, for a package install: `sudo apt remove arcode`.
 ## Engine binary
 
 The engine (`resources/opencode-cli`) is resolved at build and install time
-from npm (`opencode-linux-<arch>`), a GitHub release, or `vendor/`. If it is
-missing after an upgrade the window still opens but sessions fail with
-`spawn ... ENOENT`. Fix it in place:
+from an `anomalyco/opencode` GitHub release (current v2.x), the legacy npm
+package `opencode-linux-<arch>` (1.19.6), or `vendor/`. If it is missing after
+an upgrade the window still opens but sessions fail with `spawn ... ENOENT`.
+Fix it in place:
 
 ```bash
 node scripts/fetch-engine.mjs --target ~/.local/lib/arcode/desktop-pkg/resources

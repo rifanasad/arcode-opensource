@@ -106,6 +106,9 @@ await fsp.writeFile(stub, [
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
   "  if (req.url.startsWith('/api/skill')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
+  "  if (req.url === '/api/session/ses_gone/inbox') { res.writeHead(404, {'content-type':'application/json'}); res.end(JSON.stringify({_tag:'SessionNotFoundError',sessionID:'ses_gone',message:'Session not found: ses_gone'})); return }",
+  "  if (req.url === '/api/experimental/voice/models') { res.writeHead(404); res.end(); return }",
+  "  if (req.url === '/api/not-a-route-2x') { res.writeHead(404); res.end(); return }",
   "  if (req.method === 'POST' && req.url.startsWith('/api/session/') && req.url.endsWith('/prompt')) {",
   "    let raw = ''",
   "    req.on('data', (chunk) => { raw += chunk })",
@@ -215,11 +218,18 @@ const stateFile = path.join(root, 'service.json')
 let bridgeChild = null
 let bridgeUrl = null
 
-const engineLauncher = process.platform === 'win32'
-  ? path.join(root, 'stub-engine.cmd')
-  : stub
+// The engine path is spawned directly by the bridge on every platform, so
+// wrap the stub in a launcher script: Windows needs cmd.exe, and POSIX
+// systems (including Termux, where /usr/bin/env does not exist) should not
+// depend on a shebang inside the stub itself.
+let engineLauncher
 if (process.platform === 'win32') {
+  engineLauncher = path.join(root, 'stub-engine.cmd')
   await fsp.writeFile(engineLauncher, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\n`, 'utf8')
+} else {
+  engineLauncher = path.join(root, 'stub-engine')
+  await fsp.writeFile(engineLauncher, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, 'utf8')
+  await fsp.chmod(engineLauncher, 0o755)
 }
 
 await check('warp-cli status text is parsed in every shape', () => {
@@ -301,6 +311,30 @@ await check('stock HTML fallbacks on fork-only /api routes become JSON', async (
   const statsBody = await stats.json()
   assert(statsBody.data && typeof statsBody.data.sessions === 'number', 'stats shape wrong')
   return 'HTML fallbacks answered with JSON'
+})
+
+await check('2.x JSON errors pass through while bare 404 routes use compat', async () => {
+  const gone = await fetch(bridgeUrl + '/api/session/ses_gone/inbox')
+  assert(gone.status === 404, `error passthrough status ${gone.status}`)
+  const goneBody = await gone.json()
+  assert(goneBody._tag === 'SessionNotFoundError', `JSON error was rewritten: ${JSON.stringify(goneBody)}`)
+
+  const voice = await fetch(bridgeUrl + '/api/experimental/voice/models')
+  assert(voice.status === 200, `bare 404 compat status ${voice.status}`)
+  assert((voice.headers.get('content-type') ?? '').includes('application/json'), 'bare 404 compat not JSON')
+  const voiceBody = await voice.json()
+  assert(Array.isArray(voiceBody.data) && voiceBody.data.length === 0, 'voice compat shape wrong')
+
+  const missingGet = await fetch(bridgeUrl + '/api/not-a-route-2x')
+  assert(missingGet.status === 404, `bare 404 unknown GET status ${missingGet.status}`)
+  assert((missingGet.headers.get('content-type') ?? '').includes('application/json'), 'bare 404 unknown GET not JSON')
+
+  const knownDelete = await fetch(bridgeUrl + '/api/credential/cred_stub', { method: 'DELETE' })
+  assert(knownDelete.status === 204, `known DELETE compat status ${knownDelete.status}`)
+  const unknownDelete = await fetch(bridgeUrl + '/api/not-a-real-route', { method: 'DELETE' })
+  assert(unknownDelete.status === 404, `unknown DELETE status ${unknownDelete.status}`)
+  assert((unknownDelete.headers.get('content-type') ?? '').includes('application/json'), 'unknown DELETE is not JSON')
+  return 'JSON 404 preserved; bare 404 + DELETE compat'
 })
 
 await check('stock /api/skill payload gains Skill.Info id and path', async () => {
