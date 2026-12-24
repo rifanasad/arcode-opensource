@@ -8,9 +8,10 @@ stages a terminal tree under `build/termux/arcode`.
 Nothing is installed into `$PREFIX`. The live `opencode` command, its config,
 state and database stay untouched.
 
-No Rust toolchain is required. The engine is a Bun standalone executable built
-for the `android-arm64` target; the desktop shell, Electron runtime and renderer
-are skipped.
+No Rust or Zig toolchain is required. The engine is a Bun standalone executable
+built for the `android-arm64` target; the desktop shell, Electron runtime and
+renderer are skipped. The TUI's Android native library comes prebuilt from the
+`@androidtui` npm fork (see [OpenTUI Android native library](#opentui-android-native-library)).
 
 ## Prerequisites
 
@@ -38,8 +39,10 @@ bash scripts/build-termux.sh
 
 The first run clones `anomalyco/opencode` at the pinned tag into
 `build/cache/opencode-src` (gitignored), applies
-`packaging/patches/opencode-termux.patch`, runs `bun install --ignore-scripts`,
-builds the android-arm64 engine, stages the tree, and verifies it.
+`packaging/patches/opencode-termux.patch`, rewrites the `@opentui/*` workspace
+catalog to `npm:@androidtui/*` with `scripts/termux-opentui-alias.mjs`, runs
+`bun install --ignore-scripts`, builds the android-arm64 engine, stages the
+tree, and verifies it.
 
 Useful flags:
 
@@ -54,8 +57,9 @@ bash scripts/build-termux.sh --skip-verify           # skip the staged-tree chec
 ```
 
 Environment overrides: `ARCODE_OPENCODE_REF` (default `v2.6.7`),
-`ARCODE_OPENCODE_SRC` (default `build/cache/opencode-src`) and
-`ARCODE_OPENCODE_URL` (default `https://github.com/anomalyco/opencode.git`).
+`ARCODE_OPENCODE_SRC` (default `build/cache/opencode-src`),
+`ARCODE_OPENCODE_URL` (default `https://github.com/anomalyco/opencode.git`) and
+`ARCODE_ANDROIDTUI_VERSION` (default `0.9.17`).
 
 ## What the Android patch changes
 
@@ -80,7 +84,32 @@ bun run script/build.ts --single --skip-web-ui --skip-ripgrep --skip-install
 `--skip-web-ui` skips the browser SPA embed, `--skip-ripgrep` skips the bundled
 ripgrep download (Termux already has `rg`/`grep`), and `--skip-install` avoids
 the libc-specific native package install step after the workspace dependencies
-are already in place.
+(with the `@androidtui` aliases) are already in place.
+
+## OpenTUI Android native library
+
+Upstream `@opentui/core` has no `android-arm64` native package; building it
+unchanged makes `Tui.run` fail with
+`Unsupported OpenTUI Node asset target: android-arm64`.
+
+`scripts/termux-opentui-alias.mjs` points the root `workspaces.catalog` entries
+`@opentui/core`, `@opentui/keymap` and `@opentui/solid` at the Android OpenTUI
+fork:
+
+| Upstream catalog | Termux catalog alias |
+| --- | --- |
+| `@opentui/core` | `npm:@androidtui/core@0.9.17` |
+| `@opentui/keymap` | `npm:@androidtui/keymap@0.9.17` |
+| `@opentui/solid` | `npm:@androidtui/solid@0.9.17` |
+
+The fork publishes `@androidtui/core-android-arm64`, a Bionic aarch64
+`libopentui.so` built for Termux/Android, as an optional dependency (aliased as
+`@opentui/core-android-arm64`). No Zig or Rust toolchain is needed on device:
+`bun install` fetches the prebuilt library, Bun embeds it in the standalone
+engine through `with { type: "file" }`, and the runtime extracts it to
+`$TMPDIR/opentui-native/libopentui-<hash>.so` before loading it. Set
+`ARCODE_ANDROIDTUI_VERSION` to test another published version once the fork
+catches up with upstream's `@opentui` release.
 
 ## Staged tree
 
@@ -166,9 +195,10 @@ bash scripts/verify-termux.sh --app build/termux/arcode
 ```
 
 Checks: required files, executable bits, no desktop payload, launcher `sh -n`
-plus isolation markers, ELF aarch64 header, `node --check` on the bridge/backend
-sources, engine version vs `VERSION`, both egress prefixes, and a launcher smoke
-run against a temporary isolated root.
+plus isolation markers, ELF aarch64 header, embedded Android OpenTUI native
+asset markers, `node --check` on the bridge/backend sources, engine version vs
+`VERSION`, both egress prefixes, and a launcher smoke run against a temporary
+isolated root.
 
 ## License-gate bypass check
 
@@ -193,4 +223,6 @@ whether the gate anchors are already neutralised.
 | build fails in `bun install` | rerun with `--refresh-deps`; the workspace uses `--ignore-scripts` |
 | `engine missing or not executable` | rebuild with `scripts/build-termux.sh`; check `chmod 755 build/termux/arcode/bin/opencode` |
 | live opencode changed | run the launcher, not `build/termux/arcode/bin/opencode` directly; the launcher sets the isolated XDG root |
+| `Unsupported OpenTUI Node asset target: android-arm64` | cached checkout predates the OpenTUI alias; rerun `scripts/build-termux.sh --refresh-deps` (or `--refresh-src`) |
+| TUI waits at `Starting background server...` or port 49374 is in use | stop a stale staged `serve --service` process named in `~/.local/share/arcode-termux/state/opencode/service.json`, or pick another port with `bin/arcode service set port <port>` |
 | `serve` port conflict | pass `--port 0` and read the printed URL |

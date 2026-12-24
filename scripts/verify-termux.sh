@@ -92,6 +92,11 @@ if command -v node >/dev/null 2>&1; then
     else
         fail 'bin/opencode is not an ELF aarch64 binary'
     fi
+    if node -e 'const fs=require("fs");const b=fs.readFileSync(process.argv[1]);process.exit(b.includes(Buffer.from("@androidtui/core-android"))&&b.includes(Buffer.from("libopentui-"))?0:1)' "$app/bin/opencode" 2>/dev/null; then
+        pass 'engine embeds Android OpenTUI native asset'
+    else
+        fail 'engine lacks Android OpenTUI native asset'
+    fi
     for file in "$app/scripts/arcode-backend.mjs" "$app/packaging/egress-bridge.mjs" "$app/packaging/stock-engine-service.js"; do
         if [ -f "$file" ]; then
             if node --check "$file" >/dev/null 2>&1; then pass "node --check ${file#"$app"/}"

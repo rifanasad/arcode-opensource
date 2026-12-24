@@ -28,6 +28,7 @@ jobs:
         run: |
           bash -n scripts/build-termux.sh
           bash -n scripts/verify-termux.sh
+          node --check scripts/termux-opentui-alias.mjs
           sh -n launcher/termux/arcode
 
       - name: Patch tool reports the source bundle is already patched

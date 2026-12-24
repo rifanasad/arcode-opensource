@@ -19,6 +19,7 @@ upstream had moved to 2.x (`/api/info`, generated server passwords, native
 | Android/Termux | resolver tried Linux/npm artifacts and failed late | explicit Android detection with a pointer to `scripts/build-termux.sh` / `--from`; no upstream Android asset exists |
 | Termux build | none (only Windows/Linux Electron builds) | `scripts/build-termux.sh` compiles upstream source with Bun for the `android-arm64` target, patches under `packaging/patches/opencode-termux.patch`, stages a terminal-only tree |
 | Termux runtime | none | `launcher/termux/arcode` runs the staged engine with an isolated XDG root and autoupdate disabled; `scripts/verify-termux.sh` checks the tree |
+| Termux TUI renderer | upstream `@opentui/core` 0.9.18 has no `android-arm64` asset; `Tui.run` failed with `Unsupported OpenTUI Node asset target: android-arm64` | `scripts/termux-opentui-alias.mjs` rewrites the root `@opentui/*` catalog to `npm:@androidtui/*@0.9.17`; the engine embeds the fork's Bionic `libopentui.so` and the TUI renders under Termux |
 | 2.x server password | bridge ignored stdout password (1.19 had none) | bridge and `stock-engine-service.js` strip ANSI, parse `server password ...`, persist it, and send Basic auth upstream |
 | 2.x 404 responses | compat ran only on HTML SPA fallbacks; unknown DELETE always returned 204 | compat still handles 1.19 HTML; 2.x bare 404s go through compat only for whitelisted routes; JSON errors such as `SessionNotFoundError` pass through; unknown DELETE returns 404 JSON |
 | State collision | engine-mode state defaulted to `~/.local/state/opencode/service.json`, the same file native 2.x `serve --service` registers | engine-mode default moved to `~/.local/state/arcode-backend/engine.json`; usage ledger and egress config sit beside it |
@@ -74,3 +75,7 @@ bash scripts/verify-linux.sh
 bash scripts/build-termux.sh
 bash scripts/verify-termux.sh --app build/termux/arcode
 ```
+
+The Termux TUI was also started under a pseudo-terminal with an isolated
+`ARCODE_TERMUX_ROOT`: it rendered the OpenCode 2.6.7 screen without the OpenTUI
+asset error and exited cleanly on Ctrl+C.

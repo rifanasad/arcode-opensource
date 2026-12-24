@@ -93,7 +93,7 @@ session workspace, `Connected` model handshake and a streamed reply.*
 Android arm64 gets the upstream engine and nothing else: no Electron, no
 installer, and no `$PREFIX` install that would overwrite the running `opencode`.
 
-- **[`scripts/build-termux.sh`](scripts/build-termux.sh)** clones `anomalyco/opencode` (default `v2.6.7`), applies [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch), runs `bun install --ignore-scripts`, and compiles the standalone `android-arm64` engine with Bun — no Rust toolchain.
+- **[`scripts/build-termux.sh`](scripts/build-termux.sh)** clones `anomalyco/opencode` (default `v2.6.7`), applies [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch), rewrites the `@opentui/*` catalog to the Android `@androidtui/*` fork via [`scripts/termux-opentui-alias.mjs`](scripts/termux-opentui-alias.mjs) so the TUI embeds a prebuilt Bionic `libopentui.so`, runs `bun install --ignore-scripts`, and compiles the standalone `android-arm64` engine with Bun — no Rust or Zig toolchain.
 - **[`launcher/termux/arcode`](launcher/termux/arcode)** runs the staged engine from `build/termux/arcode/bin/` with its own XDG state root (`~/.local/share/arcode-termux`) and background autoupdate disabled, so the live opencode config, service and database are untouched.
 - **[`scripts/verify-termux.sh`](scripts/verify-termux.sh)** checks the staged tree: ELF aarch64 header, launcher isolation, version match, bridge syntax and a smoke run.
 - Docs: [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md), [`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md).
@@ -307,7 +307,7 @@ More: [`docs/BUILDING.md`](docs/BUILDING.md).
 ### Termux (Android arm64, terminal-only)
 
 Requirements: Termux arm64 with Node.js 22+, Bun 1.4.x, git and the usual clang /
-make / python3 toolchain. No Rust and no Electron.
+make / python3 toolchain. No Rust, no Zig and no Electron.
 
 ```bash
 # from a clone of this repository

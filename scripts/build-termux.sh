@@ -6,10 +6,14 @@
 # build/termux/arcode. Nothing is installed into $PREFIX, so the live
 # `opencode` command keeps running untouched.
 #
-# No Rust toolchain is needed: the engine is a Bun standalone executable built
-# for `android-arm64`. The patch in packaging/patches/opencode-termux.patch adds
-# the android target to the upstream build script, stubs the native parcel
-# watcher, and marks the iroh binding unavailable on Android.
+# No Rust or Zig toolchain is needed: the engine is a Bun standalone executable
+# built for `android-arm64`, and the TUI's Android native library comes prebuilt
+# from the @androidtui npm fork. The patch in
+# packaging/patches/opencode-termux.patch adds the android target to the
+# upstream build script, stubs the native parcel watcher, and marks the iroh
+# binding unavailable on Android. scripts/termux-opentui-alias.mjs then rewrites
+# the root @opentui/* workspace catalog to npm:@androidtui/* so bun install
+# fetches @androidtui/core-android-arm64 (libopentui.so).
 #
 # Layout produced:
 #
@@ -39,9 +43,10 @@
 #   --skip-verify     skip scripts/verify-termux.sh after staging
 #
 # Environment:
-#   ARCODE_OPENCODE_REF  opencode ref/tag to build (default: v2.6.7)
-#   ARCODE_OPENCODE_SRC  source checkout cache (default: build/cache/opencode-src)
-#   ARCODE_OPENCODE_URL  git remote (default: https://github.com/anomalyco/opencode.git)
+#   ARCODE_OPENCODE_REF       opencode ref/tag to build (default: v2.6.7)
+#   ARCODE_OPENCODE_SRC       source checkout cache (default: build/cache/opencode-src)
+#   ARCODE_OPENCODE_URL       git remote (default: https://github.com/anomalyco/opencode.git)
+#   ARCODE_ANDROIDTUI_VERSION @androidtui/* version pin (default: 0.9.17)
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -52,11 +57,13 @@ src=${ARCODE_OPENCODE_SRC:-$repo/build/cache/opencode-src}
 url=${ARCODE_OPENCODE_URL:-https://github.com/anomalyco/opencode.git}
 out=$repo/build/termux/arcode
 channel=latest
+androidtui_version=${ARCODE_ANDROIDTUI_VERSION:-0.9.17}
 from_bin=
 skip_build=0
 skip_verify=0
 refresh_src=0
 refresh_deps=0
+alias_changed=0
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -69,7 +76,7 @@ while [ $# -gt 0 ]; do
         --skip-verify) skip_verify=1; shift ;;
         --refresh-src) refresh_src=1; shift ;;
         --refresh-deps) refresh_deps=1; shift ;;
-        -h|--help) sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) printf 'build-termux: unknown argument: %s\n' "$1" >&2; exit 2 ;;
     esac
 done
@@ -86,6 +93,8 @@ command -v git >/dev/null 2>&1 || die 'git not found'
 
 patch_file=$repo/packaging/patches/opencode-termux.patch
 [ -f "$patch_file" ] || die "missing patch: $patch_file"
+alias_script=$repo/scripts/termux-opentui-alias.mjs
+[ -f "$alias_script" ] || die "missing OpenTUI alias helper: $alias_script"
 launcher=$repo/launcher/termux/arcode
 [ -f "$launcher" ] || die "missing launcher: $launcher"
 
@@ -127,12 +136,32 @@ if [ -z "$engine" ]; then
         die "patch does not apply to $src at $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo unknown); pass --refresh-src for $ref"
     fi
 
-    if [ ! -d "$src/node_modules" ] || [ "$refresh_deps" -eq 1 ]; then
-        step 3/4 'Installing workspace dependencies (bun install --ignore-scripts)'
-        ( cd -- "$src" && bun install --ignore-scripts )
-    else
+    alias_status=$(node "$alias_script" "$src")
+    case $alias_status in
+        changed)
+            alias_changed=1
+            note "OpenTUI Android alias: rewritten to npm:@androidtui/*@$androidtui_version"
+            ;;
+        unchanged)
+            note "OpenTUI Android alias: already @androidtui/*@$androidtui_version"
+            ;;
+        *)
+            die "unexpected termux-opentui-alias output: $alias_status"
+            ;;
+    esac
+
+    deps_ready=0
+    if [ "$alias_changed" -eq 0 ] && [ -d "$src/node_modules" ] && [ "$refresh_deps" -eq 0 ]; then
+        if node -e 'const fs=require("fs");const path=require("path");const [src,version]=process.argv.slice(1);try{const p=JSON.parse(fs.readFileSync(path.join(src,"packages/cli/node_modules/@opentui/core/package.json"),"utf8"));process.exit(p.name==="@androidtui/core"&&p.version===version?0:1)}catch{process.exit(1)}' "$src" "$androidtui_version"; then
+            deps_ready=1
+        fi
+    fi
+    if [ "$deps_ready" -eq 1 ]; then
         step 3/4 'Reusing workspace node_modules'
         note "use --refresh-deps to reinstall"
+    else
+        step 3/4 'Installing workspace dependencies (bun install --ignore-scripts)'
+        ( cd -- "$src" && bun install --ignore-scripts )
     fi
 
     if [ "$skip_build" -eq 1 ]; then

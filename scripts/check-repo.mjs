@@ -37,7 +37,7 @@ const REQUIRED = [
   'scripts/build-linux.sh', 'scripts/verify-linux.sh',
   'scripts/package-release-linux.sh', 'scripts/fetch-engine.mjs',
   'scripts/test-service-shim.mjs', 'scripts/test-egress-bridge.mjs',
-  'scripts/build-termux.sh', 'scripts/verify-termux.sh',
+  'scripts/build-termux.sh', 'scripts/verify-termux.sh', 'scripts/termux-opentui-alias.mjs',
   'packaging/stock-engine-service.js',
   'packaging/egress-bridge.mjs',
   'packaging/bridge-app/main.js',
@@ -197,13 +197,15 @@ if (fs.existsSync(rendererAssets)) {
 //    isolated launcher must stay wired together.
 const termuxPatch = path.join(root, 'packaging', 'patches', 'opencode-termux.patch')
 const termuxBuild = path.join(root, 'scripts', 'build-termux.sh')
+const termuxAlias = path.join(root, 'scripts', 'termux-opentui-alias.mjs')
 const termuxLauncher = path.join(root, 'launcher', 'termux', 'arcode')
 const termuxVerify = path.join(root, 'scripts', 'verify-termux.sh')
 const termuxParts = [
   [termuxPatch, ['{ os: "android", arch: "arm64" }', 'parcel-watcher-unavailable-on-android', 'iroh']],
-  [termuxBuild, ['OPENCODE_TARGET=android-arm64', 'packaging/patches/opencode-termux.patch', 'bun install --ignore-scripts']],
+  [termuxBuild, ['OPENCODE_TARGET=android-arm64', 'packaging/patches/opencode-termux.patch', 'scripts/termux-opentui-alias.mjs', 'ARCODE_ANDROIDTUI_VERSION', 'bun install --ignore-scripts']],
+  [termuxAlias, ['@androidtui', 'workspaces', 'catalog']],
   [termuxLauncher, ['ARCODE_TERMUX_ROOT', 'XDG_STATE_HOME', 'OPENCODE_DISABLE_AUTOUPDATE']],
-  [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT']],
+  [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT', '@androidtui/core-android']],
 ]
 const termuxMissing = []
 for (const [file, needles] of termuxParts) {
