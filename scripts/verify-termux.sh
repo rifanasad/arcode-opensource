@@ -84,6 +84,14 @@ case $launcher_text in
     *OPENCODE_DISABLE_AUTOUPDATE*) pass 'launcher disables self-update by default' ;;
     *) fail 'launcher does not disable background autoupdate' ;;
 esac
+case $launcher_text in
+    *ARCODE_BRIDGE_URL*) pass 'launcher wires the local egress bridge URL' ;;
+    *) fail 'launcher does not wire ARCODE_BRIDGE_URL' ;;
+esac
+case $launcher_text in
+    *ARCODE_TERMUX_LOCAL_SERVER*) pass 'launcher marks bridge --server as local' ;;
+    *) fail 'launcher does not export ARCODE_TERMUX_LOCAL_SERVER' ;;
+esac
 
 section 'Engine binary'
 if command -v node >/dev/null 2>&1; then
@@ -96,6 +104,11 @@ if command -v node >/dev/null 2>&1; then
         pass 'engine embeds Android OpenTUI native asset'
     else
         fail 'engine lacks Android OpenTUI native asset'
+    fi
+    if node -e 'const fs=require("fs");const b=fs.readFileSync(process.argv[1]);process.exit(b.includes(Buffer.from("quick pill rotation"))&&b.includes(Buffer.from("Usage Shield & Auto-Reset"))&&b.includes(Buffer.from("arcode-auto-jb.json"))?0:1)' "$app/bin/opencode" 2>/dev/null; then
+        pass 'engine embeds Auto JB and Usage Shield TUI plugin'
+    else
+        fail 'engine lacks Auto JB / Usage Shield TUI plugin'
     fi
     for file in "$app/scripts/arcode-backend.mjs" "$app/packaging/egress-bridge.mjs" "$app/packaging/stock-engine-service.js"; do
         if [ -f "$file" ]; then
@@ -122,6 +135,20 @@ if [ -d "$app/packaging" ] && [ -f "$app/packaging/egress-bridge.mjs" ]; then
         pass 'egress bridge answers both fork prefixes'
     else
         fail 'egress bridge prefixes missing'
+    fi
+    if grep -q 'abliterated' "$app/packaging/egress-bridge.mjs" && grep -q 'arcode-auto-jb.json' "$app/packaging/egress-bridge.mjs"; then
+        pass 'egress bridge answers Auto JB routes on the shared state file'
+    else
+        fail 'egress bridge Auto JB routes missing'
+    fi
+    if grep -q '/egress/test-node' "$app/packaging/egress-bridge.mjs" \
+        && grep -q '/egress/clear-history' "$app/packaging/egress-bridge.mjs" \
+        && grep -q '/egress/clear-burnt' "$app/packaging/egress-bridge.mjs" \
+        && grep -q '/egress/harvest' "$app/packaging/egress-bridge.mjs" \
+        && grep -q 'recordRotation' "$app/packaging/egress-bridge.mjs"; then
+        pass 'egress bridge answers parity routes and records rotation reason/latency'
+    else
+        fail 'egress bridge parity routes or rotation history missing'
     fi
 fi
 

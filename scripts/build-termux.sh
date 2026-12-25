@@ -8,12 +8,15 @@
 #
 # No Rust or Zig toolchain is needed: the engine is a Bun standalone executable
 # built for `android-arm64`, and the TUI's Android native library comes prebuilt
-# from the @androidtui npm fork. The patch in
-# packaging/patches/opencode-termux.patch adds the android target to the
+# from the @androidtui npm fork. Every patch in packaging/patches/*.patch is
+# applied in sorted order: opencode-termux.patch adds the android target to the
 # upstream build script, stubs the native parcel watcher, and marks the iroh
-# binding unavailable on Android. scripts/termux-opentui-alias.mjs then rewrites
-# the root @opentui/* workspace catalog to npm:@androidtui/* so bun install
-# fetches @androidtui/core-android-arm64 (libopentui.so).
+# binding unavailable on Android; opencode-arcode-parity.patch adds the Auto JB
+# instruction override, the lazy instruction-discovery bypass, the local-server
+# bootstrap flag and the Arcode TUI parity plugin (/autojb, /shield, /reset-limit,
+# /rotate-ip). scripts/termux-opentui-alias.mjs then rewrites the root @opentui/*
+# workspace catalog to npm:@androidtui/* so bun install fetches
+# @androidtui/core-android-arm64 (libopentui.so).
 #
 # Layout produced:
 #
@@ -91,8 +94,11 @@ die() { printf 'build-termux: %s\n' "$*" >&2; exit 1; }
 command -v node >/dev/null 2>&1 || die 'node not found (needed for version metadata and verification)'
 command -v git >/dev/null 2>&1 || die 'git not found'
 
-patch_file=$repo/packaging/patches/opencode-termux.patch
-[ -f "$patch_file" ] || die "missing patch: $patch_file"
+shopt -s nullglob
+patches=("$repo"/packaging/patches/*.patch)
+shopt -u nullglob
+[ "${#patches[@]}" -gt 0 ] || die "missing patches under $repo/packaging/patches"
+[ -f "$repo/packaging/patches/opencode-termux.patch" ] || die "missing patch: $repo/packaging/patches/opencode-termux.patch"
 alias_script=$repo/scripts/termux-opentui-alias.mjs
 [ -f "$alias_script" ] || die "missing OpenTUI alias helper: $alias_script"
 launcher=$repo/launcher/termux/arcode
@@ -126,15 +132,18 @@ if [ -z "$engine" ]; then
     fi
     note "commit: $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
-    step 2/4 "Applying Android build patch"
-    if git -C "$src" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
-        note 'already applied'
-    elif git -C "$src" apply --check "$patch_file" >/dev/null 2>&1; then
-        git -C "$src" apply "$patch_file"
-        note "applied $(basename -- "$patch_file")"
-    else
-        die "patch does not apply to $src at $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo unknown); pass --refresh-src for $ref"
-    fi
+    step 2/4 "Applying Arcode patches"
+    for patch_file in "${patches[@]}"; do
+        patch_name=$(basename -- "$patch_file")
+        if git -C "$src" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+            note "already applied: $patch_name"
+        elif git -C "$src" apply --check "$patch_file" >/dev/null 2>&1; then
+            git -C "$src" apply "$patch_file"
+            note "applied $patch_name"
+        else
+            die "patch $patch_name does not apply to $src at $(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo unknown); pass --refresh-src for $ref"
+        fi
+    done
 
     alias_status=$(node "$alias_script" "$src")
     case $alias_status in

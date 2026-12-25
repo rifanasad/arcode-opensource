@@ -93,9 +93,10 @@ session workspace, `Connected` model handshake and a streamed reply.*
 Android arm64 gets the upstream engine and nothing else: no Electron, no
 installer, and no `$PREFIX` install that would overwrite the running `opencode`.
 
-- **[`scripts/build-termux.sh`](scripts/build-termux.sh)** clones `anomalyco/opencode` (default `v2.6.7`), applies [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch), rewrites the `@opentui/*` catalog to the Android `@androidtui/*` fork via [`scripts/termux-opentui-alias.mjs`](scripts/termux-opentui-alias.mjs) so the TUI embeds a prebuilt Bionic `libopentui.so`, runs `bun install --ignore-scripts`, and compiles the standalone `android-arm64` engine with Bun — no Rust or Zig toolchain.
-- **[`launcher/termux/arcode`](launcher/termux/arcode)** runs the staged engine from `build/termux/arcode/bin/` with its own XDG state root (`~/.local/share/arcode-termux`) and background autoupdate disabled, so the live opencode config, service and database are untouched.
-- **[`scripts/verify-termux.sh`](scripts/verify-termux.sh)** checks the staged tree: ELF aarch64 header, launcher isolation, version match, bridge syntax and a smoke run.
+- **[`scripts/build-termux.sh`](scripts/build-termux.sh)** clones `anomalyco/opencode` (default `v2.6.7`), applies all patches under `packaging/patches/*.patch` ([`opencode-termux.patch`](packaging/patches/opencode-termux.patch) and [`opencode-arcode-parity.patch`](packaging/patches/opencode-arcode-parity.patch)), rewrites the `@opentui/*` catalog to the Android `@androidtui/*` fork via [`scripts/termux-opentui-alias.mjs`](scripts/termux-opentui-alias.mjs) so the TUI embeds a prebuilt Bionic `libopentui.so`, runs `bun install --ignore-scripts`, and compiles the standalone `android-arm64` engine with Bun — no Rust or Zig toolchain.
+- **[`launcher/termux/arcode`](launcher/termux/arcode)** runs the staged engine from `build/termux/arcode/bin/` with its own XDG state root (`~/.local/share/arcode-termux`) and background autoupdate disabled, so the live opencode config, service and database are untouched. Interactive TUI launches also start/reuse the local egress bridge and point the engine at it.
+- **Desktop parity in the TUI:** footer pills (`Auto JB ○/● [✎]`, armed `Auto-Reset` / `Shield (CF Proxy)` with masked IP + eye toggle + `[↻]` quick rotate), `/autojb` (instruction-set picker, multiline editor, presets, replaces workspace `AGENTS.md`), `/shield` (Simple hero/switches/custom proxy + Advanced five tabs, worker/WireGuard/SSH inputs, Activity Log), `/reset-limit`, `/rotate-ip`, and automatic rotate-and-resume when a provider limit error hits.
+- **[`scripts/verify-termux.sh`](scripts/verify-termux.sh)** checks the staged tree: ELF aarch64 header, launcher isolation and bridge wires, parity patch/bridge markers, version match, bridge syntax and a smoke run.
 - Docs: [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md), [`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md).
 
 ### Linux — a first-class portable tree
@@ -126,8 +127,10 @@ Same shell, same bridge routes, different engine packaging.
 | Freebuff engine | `freebuff/` auxiliary engine | not shipped (no Linux build) |
 
 Termux is terminal-only: it runs the upstream `anomalyco/opencode` engine from
-source instead of the Electron shell, so the desktop feature rows above do not
-apply there. The local egress bridge and standalone backend still work.
+source instead of the Electron shell, with an Arcode parity patch adding the
+Auto JB instruction override and TUI controls for Usage Shield / Auto-Reset
+(`/autojb`, `/shield`, `/reset-limit`, `/rotate-ip`) backed by the local egress
+bridge. The standalone backend still works.
 
 ### The engine finds itself
 
@@ -320,6 +323,8 @@ The launcher keeps config, data, state and cache under
 `~/.local/share/arcode-termux` and disables background autoupdate by default,
 so the live `opencode` package keeps its own state. Set
 `ARCODE_TERMUX_SHARE_OPENCODE=1` to reuse the normal opencode directories.
+Inside the TUI, use `/autojb` for Auto JB instructions and `/shield` for Usage
+Shield, Auto-Rotate on Limit, Auto-Resume Chat, Reset Limit Now and Rotate IP.
 Details: [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md) and
 [`docs/UPSTREAM-SYNC.md`](docs/UPSTREAM-SYNC.md).
 
@@ -440,7 +445,8 @@ Nothing here is shipped yet — this is the roadmap, not a changelog entry.
 | [`scripts/test-service-shim.mjs`](scripts/test-service-shim.mjs) | Service-shim contract tests |
 | [`scripts/verify.ps1`](scripts/verify.ps1) · [`scripts/verify-linux.sh`](scripts/verify-linux.sh) | Runtime verification |
 | [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/build-linux.sh`](scripts/build-linux.sh) · [`scripts/build-termux.sh`](scripts/build-termux.sh) | Full builds |
-| [`scripts/verify-termux.sh`](scripts/verify-termux.sh) · [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch) | Termux tree verification and upstream Android build patch |
+| [`scripts/verify-termux.sh`](scripts/verify-termux.sh) · [`packaging/patches/opencode-termux.patch`](packaging/patches/opencode-termux.patch) · [`packaging/patches/opencode-arcode-parity.patch`](packaging/patches/opencode-arcode-parity.patch) | Termux tree verification, Android build patch and TUI desktop-parity patch |
+| [`scripts/test-termux-limit-bypass.py`](scripts/test-termux-limit-bypass.py) · [`scripts/test-termux-parity-tui.py`](scripts/test-termux-parity-tui.py) · [`scripts/termux_pty.py`](scripts/termux_pty.py) | Staged Termux PTY end-to-end tests: limit bypass/auto-resume + Auto JB replacement, and desktop-parity TUI interactions |
 | [`scripts/package-release.ps1`](scripts/package-release.ps1) · [`scripts/package-release-linux.sh`](scripts/package-release-linux.sh) | Release artifacts |
 | [`packaging/stock-engine-service.js`](packaging/stock-engine-service.js) | Stock-engine service shim |
 | [`launcher/linux/arcode`](launcher/linux/arcode) · [`launcher/termux/arcode`](launcher/termux/arcode) | POSIX launchers (desktop and Termux) |
@@ -476,7 +482,9 @@ entry, and CI builds the tarball. See [`docs/BUILDING-LINUX.md`](docs/BUILDING-L
 Yes, terminal-only: `scripts/build-termux.sh` compiles upstream
 `anomalyco/opencode` v2.6.7 from source for android-arm64 and stages it under
 `build/termux/arcode`, without installing into `$PREFIX` or touching the live
-`opencode`. See [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md).
+`opencode`. The parity patch adds Auto JB (`/autojb`) and Usage Shield /
+Auto-Reset (`/shield`, `/reset-limit`, `/rotate-ip`) with bridge-backed
+auto-rotate and auto-resume. See [`docs/BUILDING-TERMUX.md`](docs/BUILDING-TERMUX.md).
 
 **What about macOS?**
 Not shipped. The renderer is browser tech, so a future port is mostly packaging

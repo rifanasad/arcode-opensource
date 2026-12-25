@@ -72,8 +72,53 @@ are refused with HTTP 413 `usage_body_limit` before the ledger is touched.
 A new local day at `resetHour` replaces the ledger with fresh counters on the
 next request or route call.
 
+## TUI controls (Termux)
+
+The Termux TUI plugin exposes the desktop Usage Shield and Auto-Reset controls:
+
+- **Footer pills** in both the composer and home footers: `Auto JB ○/● [✎]`
+  (toggle + edit dialog), the Shield pill (`Auto-Reset` when armed,
+  `Shield (Auto)`, `Shield (CF Proxy)`, `Shield (Proxy Pool)`, or `Shield Off`),
+  the masked exit IP with colo (`•••••••• · <colo>`), an eye toggle
+  (`[◌]/[◉]`) local to each footer, and `[↻]` for a quick rotation. A quick
+  rotation posts `/_arcodeapp/egress/rotate {reason:"quick pill rotation"}`,
+  records `reason`/`latencyMs`/`fromIp`/`toIp` history, and shows
+  `IP Switched (<method>)` or `IP Switch Failed`.
+- `/shield` opens the dialog with a `Simple` / `Advanced` switch. Simple has the
+  hero probe stats, `Automatic (Recommended)` / `Turn Shield Off` cards,
+  Egress Routing / Auto-Rotate on Limit / Auto-Resume Chat switches, and a
+  `Custom Proxies:` editor with `[Add Proxies]`. Advanced has five tabs:
+  `Overview & Chain`, `VPN & SSH (n)`, `Cloudflare Proxy (n)`,
+  `Proxy Pool & Tor (n)` and `Activity Log (n)`, including `Test Connection`,
+  `Reset Limit Now`, `Rotate IP`, worker template copy and add/Use, WireGuard
+  config textarea, SSH tunnel input, free-proxy/Tor actions, and `Clear Log`.
+- `/reset-limit` clears the local usage ledger (`POST /_arcodeapp/usage/reset`)
+  and then rotates the egress identity.
+- `/rotate-ip` calls `POST /_arcodeapp/egress/rotate` with
+  `{reason: "manual trigger"}`.
+- When a session fails with a provider limit error (`provider.free-limit`,
+  `provider.go-limit`, `provider.go-access`, or a quota message) the plugin
+  checks the bridge's `/egress` config. If Auto-Rotate on Limit is on it
+  rotates; if rotation succeeds and Auto-Resume Chat is on it resends the last
+  user message (files, agents and skills included) after a short delay. A 45 s
+  per-session cooldown prevents rotation loops.
+
+The TUI talks to the bridge started by `launcher/termux/arcode` (see
+[`BUILDING-TERMUX.md`](BUILDING-TERMUX.md#local-egress-bridge-lifecycle)). When
+no bridge is reachable the dialogs report `bridge not running`.
+
 ## Testing
 
 `node scripts/test-egress-bridge.mjs` covers the gate end to end: daily cap
-returning 429, per-session cap isolation, summary shape, ledger file, and
-pass-through when disabled.
+returning 429, per-session cap isolation, summary shape, ledger file,
+pass-through when disabled, direct rotation history (`reason`, `latencyMs`,
+`fromIp`/`toIp`), clear-history/clear-burnt/test-node routes on both prefixes,
+and the Auto JB routes (toggle, content save, preset preservation,
+1,000,000-char cap, reset).
+
+`TMPDIR=$PWD/build/cache/tmp python3 scripts/test-termux-limit-bypass.py` runs
+the staged engine under a PTY for the real limit-bypass/auto-resume flow and
+Auto JB workspace-instruction replacement.
+`TMPDIR=$PWD/build/cache/tmp python3 scripts/test-termux-parity-tui.py` drives
+the desktop-matched TUI pills, dialogs and Advanced tabs against the staged
+build and a local egress bridge.

@@ -18,7 +18,8 @@ upstream had moved to 2.x (`/api/info`, generated server passwords, native
 | Engine source | npm registry first (`opencode-linux-<arch>`, stale at 1.19.6) | GitHub release first (`anomalyco/opencode`, currently v2.6.7), SHA-256 checked against `SHA256SUMS`; npm kept as explicit legacy fallback |
 | Android/Termux | resolver tried Linux/npm artifacts and failed late | explicit Android detection with a pointer to `scripts/build-termux.sh` / `--from`; no upstream Android asset exists |
 | Termux build | none (only Windows/Linux Electron builds) | `scripts/build-termux.sh` compiles upstream source with Bun for the `android-arm64` target, patches under `packaging/patches/opencode-termux.patch`, stages a terminal-only tree |
-| Termux runtime | none | `launcher/termux/arcode` runs the staged engine with an isolated XDG root and autoupdate disabled; `scripts/verify-termux.sh` checks the tree |
+| Termux runtime | none | `launcher/termux/arcode` runs the staged engine with an isolated XDG root and autoupdate disabled; for interactive TUI launches it starts/reuses the local egress bridge and injects `--server <bridge-url>` with `ARCODE_TERMUX_LOCAL_SERVER=1`, then cleans the bridge up on exit; `scripts/verify-termux.sh` checks the tree |
+| Termux desktop parity | desktop-only Auto JB editor/override and Usage Shield/Auto-Reset controls absent from the TUI | `packaging/patches/opencode-arcode-parity.patch` injects Auto JB instructions in the engine config plugin, suppresses workspace instructions while Auto JB is on, treats the launcher bridge as a local server, and registers a built-in TUI plugin with `/autojb`, `/shield`, `/reset-limit`, `/rotate-ip`, footer indicators, and rotate-and-resume on provider limit errors; the bridge answers `/_arcodeapp/abliterated*` and `/_olliecode/abliterated*` on the shared `arcode-auto-jb.json` |
 | Termux TUI renderer | upstream `@opentui/core` 0.9.18 has no `android-arm64` asset; `Tui.run` failed with `Unsupported OpenTUI Node asset target: android-arm64` | `scripts/termux-opentui-alias.mjs` rewrites the root `@opentui/*` catalog to `npm:@androidtui/*@0.9.17`; the engine embeds the fork's Bionic `libopentui.so` and the TUI renders under Termux |
 | 2.x server password | bridge ignored stdout password (1.19 had none) | bridge and `stock-engine-service.js` strip ANSI, parse `server password ...`, persist it, and send Basic auth upstream |
 | 2.x 404 responses | compat ran only on HTML SPA fallbacks; unknown DELETE always returned 204 | compat still handles 1.19 HTML; 2.x bare 404s go through compat only for whitelisted routes; JSON errors such as `SessionNotFoundError` pass through; unknown DELETE returns 404 JSON |
@@ -61,6 +62,10 @@ Probed against the locally built `v2.6.7` engine (`serve --hostname 127.0.0.1
   (`scripts/apply-opensource-patch.mjs`); upstream has no Arcode gate.
 - Egress Shield (`/_arcodeapp/egress*`), Usage Shield ledger and IP rotation /
   limit reset stack.
+- Auto JB instruction editing and workspace `AGENTS.md` replacement
+  (`/autojb`, `/_arcodeapp/abliterated*`), plus the TUI parity plugin exposing
+  Usage Shield, Auto-Rotate on Limit, Auto-Resume Chat, Reset Limit Now and
+  Rotate IP in the terminal app.
 - The Termux build is terminal-only: no Electron, no renderer, no browser SPA
   assets.
 
@@ -74,8 +79,21 @@ node scripts/test-service-shim.mjs
 bash scripts/verify-linux.sh
 bash scripts/build-termux.sh
 bash scripts/verify-termux.sh --app build/termux/arcode
+TMPDIR=$PWD/build/cache/tmp python3 scripts/test-termux-limit-bypass.py
+TMPDIR=$PWD/build/cache/tmp python3 scripts/test-termux-parity-tui.py
 ```
 
-The Termux TUI was also started under a pseudo-terminal with an isolated
-`ARCODE_TERMUX_ROOT`: it rendered the OpenCode 2.6.7 screen without the OpenTUI
-asset error and exited cleanly on Ctrl+C.
+The Termux TUI was started under a pseudo-terminal through the staged launcher
+with an isolated `ARCODE_TERMUX_ROOT`: it rendered the OpenCode 2.6.7 screen
+without the OpenTUI asset error and exited cleanly with the bridge and engine
+reaped. `scripts/test-termux-parity-tui.py` drives the desktop-matched TUI
+interactions under the same PTY harness: footer eye toggle and quick rotate
+(history + toast), Auto JB toggle and edit dialog (multiline text, save preset,
+picker switching), `/autojb` and `/shield`, Simple cards/switches/custom proxy,
+Advanced five tabs, worker template copy/add/Use, WireGuard textarea + SSH add,
+Proxy Pool & Tor controls, Activity Log + Clear Log, and footer refresh.
+`scripts/test-termux-limit-bypass.py` drives a stub provider limit error
+through the bridge, rotates via a stub Cloudflare Worker, and verifies the
+session prompt is resumed and Auto JB on/off replaces/restores workspace
+`AGENTS.md` in the system prompt, without touching live opencode config or
+processes.

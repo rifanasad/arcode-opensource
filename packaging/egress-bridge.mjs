@@ -60,6 +60,7 @@ const STATE_SAVE_DEBOUNCE_MS = 250
 const MAX_HISTORY = 40
 const MAX_BURNT = 200
 const USAGE_LEDGER_ENTRY = 'arcode-usage.json'
+const MAX_ROUTE_BODY = 4 * 1024 * 1024
 const USAGE_SAVE_DEBOUNCE_MS = 500
 const MAX_USAGE_RECENT = 50
 const MAX_SKILL_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -93,9 +94,17 @@ function defaultConfig() {
       'ssh-tunnel',
     ],
     targetHostScope: 'metered',
+    targetScope: 'metered',
     customHosts: [],
     maxRotations: 20,
+    maxRotationsPerHour: 20,
     rotationIntervalSec: 30,
+    cooldownMs: 30000,
+    proactiveRotateEvery: 0,
+    rotateIdentity: false,
+    warpProxyUrl: 'socks5h://127.0.0.1:40000',
+    torSocksPort: 9150,
+    torControlPort: 9151,
     cloudflareWorkers: [],
     activeWorkerIndex: 0,
     wireguardProfiles: [],
@@ -103,9 +112,51 @@ function defaultConfig() {
     proxies: [],
     activeProxyIndex: 0,
     autoHarvest: false,
+    autoHarvestFreeProxies: false,
     harvestSources: [],
     usage: defaultUsageConfig(),
   }
+}
+
+// The desktop renderer stores a few settings under different names than the
+// bridge's own rotation engine. Keep both spellings in sync so the TUI, the
+// desktop renderer and the bridge agree on the same arcode-egress.json.
+const CONFIG_ALIASES = [
+  ['targetScope', 'targetHostScope'],
+  ['maxRotationsPerHour', 'maxRotations'],
+  ['autoHarvestFreeProxies', 'autoHarvest'],
+]
+
+function syncConfigAliases(config, patch = {}) {
+  for (const [desktop, bridge] of CONFIG_ALIASES) {
+    if (Object.prototype.hasOwnProperty.call(patch, desktop)) config[bridge] = config[desktop]
+    else if (Object.prototype.hasOwnProperty.call(patch, bridge)) config[desktop] = config[bridge]
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'cooldownMs')) {
+    config.rotationIntervalSec = Math.max(0, Number(config.cooldownMs) || 0) / 1000
+  } else if (Object.prototype.hasOwnProperty.call(patch, 'rotationIntervalSec')) {
+    config.cooldownMs = Math.max(0, Number(config.rotationIntervalSec) || 0) * 1000
+  }
+}
+
+function applyConfigPatch(config, patch) {
+  Object.assign(config, patch)
+  syncConfigAliases(config, patch ?? {})
+}
+
+function reconcileLoadedConfig(saved) {
+  const raw = saved && typeof saved === 'object' ? saved : {}
+  const config = { ...defaultConfig(), ...raw }
+  for (const [desktop, bridge] of CONFIG_ALIASES) {
+    if (Object.prototype.hasOwnProperty.call(raw, desktop)) config[bridge] = raw[desktop]
+    else if (Object.prototype.hasOwnProperty.call(raw, bridge)) config[desktop] = raw[bridge]
+  }
+  if (Object.prototype.hasOwnProperty.call(raw, 'cooldownMs')) {
+    config.rotationIntervalSec = Math.max(0, Number(raw.cooldownMs) || 0) / 1000
+  } else if (Object.prototype.hasOwnProperty.call(raw, 'rotationIntervalSec')) {
+    config.cooldownMs = Math.max(0, Number(raw.rotationIntervalSec) || 0) * 1000
+  }
+  return config
 }
 
 // --- usage limits ---------------------------------------------------------
@@ -347,6 +398,7 @@ const VALUE_FLAGS = new Map([
   ['--auth-header', 'authHeader'],
   ['--auth-user', 'authUser'],
   ['--server-key', 'serverKey'],
+  ['--config-dir', 'configDir'],
 ])
 
 export function parseArgs(argv) {
@@ -877,7 +929,9 @@ let activeWireproxyPort = null
 async function rotateWireguard(config, root, startPort = 9080) {
   const exe = wireproxyPath(root)
   if (!fs.existsSync(exe)) throw new Error(`wireproxy not found (looked for ${exe}). Restore app/deps/wireproxy or add wireproxy to PATH.`)
-  const enabled = (config.wireguardProfiles ?? []).filter((p) => p.enabled !== false && p.conf)
+  const enabled = (config.wireguardProfiles ?? [])
+    .map((p) => ({ ...p, conf: p.conf ?? p.configText }))
+    .filter((p) => p.enabled !== false && p.conf)
   if (enabled.length === 0) throw new Error('No WireGuard .conf profiles configured')
   const curl = curlBinary(root)
   const nextIndex = ((config.activeWireguardIndex ?? -1) + 1) % enabled.length
@@ -911,6 +965,7 @@ async function rotateWireguard(config, root, startPort = 9080) {
 }
 
 function proxyTrace(proxy, curl, viaWarp) {
+  const started = Date.now()
   const url = typeof proxy === 'string' ? proxy : proxy.url
   const parsed = new URL(url)
   const host = parsed.hostname
@@ -933,8 +988,82 @@ function proxyTrace(proxy, curl, viaWarp) {
       const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
       if (m) map[m[1]] = m[2].trim()
     }
-    return map.ip ? { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: map.warp ?? '' } : { ok: false, error: 'no ip in trace' }
+    return map.ip
+      ? { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: map.warp ?? '', latencyMs: Date.now() - started }
+      : { ok: false, error: 'no ip in trace' }
   })
+}
+
+async function testWireguardProfile(config, root, profileId) {
+  const profile = (config.wireguardProfiles ?? []).find((p) => p && p.id === profileId)
+  if (!profile) return { ok: false, error: 'WireGuard profile not found' }
+  const exe = wireproxyPath(root)
+  if (!fs.existsSync(exe)) {
+    return { ok: false, error: `wireproxy not found (looked for ${exe}). Restore app/deps/wireproxy or add wireproxy to PATH.` }
+  }
+  const conf = profile.conf ?? profile.configText
+  if (!conf) return { ok: false, error: 'WireGuard profile has no config text' }
+  const port = 9190
+  let child = null
+  try {
+    const runtimeDir = path.join(os.tmpdir(), 'arcode-egress-wg')
+    await fsp.mkdir(runtimeDir, { recursive: true })
+    const confFile = path.join(runtimeDir, 'wg-test.conf')
+    await fsp.writeFile(confFile, wireproxyConfig(conf, port), 'utf8')
+    child = spawn(exe, ['-c', confFile], { detached: true, windowsHide: true, stdio: 'ignore' })
+    child.unref()
+    const deadline = Date.now() + 8000
+    let checked = null
+    while (Date.now() < deadline) {
+      if (await portOpen(port)) {
+        checked = await trace(port, curlBinary(root))
+        if (checked.ok) break
+      }
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    if (!checked?.ok) return { ok: false, error: checked?.error ?? 'SOCKS port closed' }
+    return checked
+  } catch (err) {
+    return { ok: false, error: err.message ?? String(err) }
+  } finally {
+    if (child && !child.killed) {
+      try { child.kill('SIGTERM') } catch {}
+    }
+  }
+}
+
+async function testSshTunnel(config, root, tunnelId) {
+  const tunnel = (config.sshTunnels ?? []).find((t) => t && t.id === tunnelId)
+  if (!tunnel) return { ok: false, error: 'SSH tunnel not found' }
+  const ssh = pathLookup([`ssh${EXE}`, 'ssh'])
+  if (!ssh) return { ok: false, error: 'ssh not found on PATH' }
+  const port = 9191
+  const args = ['-N', '-D', `127.0.0.1:${port}`, '-C', '-o', 'ServerAliveInterval=30', '-o', 'ExitOnForwardFailure=yes', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8']
+  if (tunnel.identityFile) args.push('-i', tunnel.identityFile)
+  if (tunnel.port) args.push('-p', String(tunnel.port))
+  args.push(`${tunnel.username ? tunnel.username + '@' : ''}${tunnel.host}`)
+  let child = null
+  try {
+    child = spawn(ssh, args, { detached: true, windowsHide: true, stdio: 'ignore' })
+    child.unref()
+    const deadline = Date.now() + 10000
+    let checked = null
+    while (Date.now() < deadline) {
+      if (await portOpen(port)) {
+        checked = await trace(port, curlBinary(root))
+        if (checked.ok) break
+      }
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    if (!checked?.ok) return { ok: false, error: checked?.error ?? 'SSH port closed' }
+    return checked
+  } catch (err) {
+    return { ok: false, error: err.message ?? String(err) }
+  } finally {
+    if (child && !child.killed) {
+      try { child.kill('SIGTERM') } catch {}
+    }
+  }
 }
 
 async function rotateProxyPool(config, root) {
@@ -954,25 +1083,33 @@ async function rotateProxyPool(config, root) {
   throw new Error('All configured proxies failed the IP trace')
 }
 
+async function workerProbe(worker, curl) {
+  const started = Date.now()
+  const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
+  if (worker.token) args.push('-H', `authorization: Bearer ${worker.token}`)
+  const url = /^https?:\/\//i.test(worker.url) ? worker.url : `https://${worker.url}`
+  args.push(url.replace(/\/+$/, '') + '/cdn-cgi/trace')
+  const result = await run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 })
+  if (!result.ok) return { ok: false, error: result.stderr || 'Worker trace failed' }
+  const map = {}
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
+    if (m) map[m[1]] = m[2].trim()
+  }
+  if (!map.ip) return { ok: false, error: 'Worker returned no IP' }
+  return { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: '', latencyMs: Date.now() - started }
+}
+
 async function rotateWorker(config, root) {
   const curl = curlBinary(root)
   const workers = (config.cloudflareWorkers ?? []).filter((w) => w.enabled !== false && w.url)
   if (workers.length === 0) throw new Error('No Cloudflare Worker URLs configured')
   const index = ((config.activeWorkerIndex ?? -1) + 1) % workers.length
   const worker = workers[index]
-  const args = ['-sS', '--max-time', String(TRACE_TIMEOUT_MS / 1000)]
-  if (worker.token) args.push('-H', `authorization: Bearer ${worker.token}`)
-  args.push(worker.url.replace(/\/+$/, '') + '/cdn-cgi/trace')
-  const result = await run(curl, args, { timeout: TRACE_TIMEOUT_MS + 2000 })
-  if (!result.ok) throw new Error('Worker trace failed: ' + (result.stderr || 'unknown error'))
-  const map = {}
-  for (const line of result.stdout.split(/\r?\n/)) {
-    const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
-    if (m) map[m[1]] = m[2].trim()
-  }
-  if (!map.ip) throw new Error('Worker returned no IP')
+  const checked = await workerProbe(worker, curl)
+  if (!checked.ok) throw new Error('Worker trace failed: ' + (checked.error || 'unknown error'))
   config.activeWorkerIndex = index
-  return { ok: true, trace: { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '', warp: '' }, worker: worker.url }
+  return { ok: true, trace: checked, worker: worker.url }
 }
 
 let sshChild = null
@@ -1020,18 +1157,24 @@ async function rotateMethod(method, config, state, caps, root) {
     case 'proxy-pool': return rotateProxyPool(config, root)
     case 'cloudflare-worker': return rotateWorker(config, root)
     case 'ssh-tunnel': return rotateSsh(config, root)
-    case 'direct': return trace(null, curlBinary(root))
+    case 'direct': {
+      const checked = await trace(null, curlBinary(root))
+      if (!checked.ok) throw new Error(checked.error || 'Direct trace failed')
+      return { ok: true, trace: checked, note: 'Direct connection trace' }
+    }
     default: throw new Error('Unknown rotation method: ' + method)
   }
 }
 
-function recordRotation(state, config, result, method, fromIp) {
+function recordRotation(state, config, result, method, fromIp, reason = 'manual trigger') {
   const now = Date.now()
   const id = crypto.randomUUID()
   const entry = {
     id,
     method,
+    reason,
     at: now,
+    latencyMs: result.trace?.latencyMs ?? 0,
     fromIp: fromIp ?? state.currentIp ?? null,
     toIp: result.trace?.ip ?? null,
     colo: result.trace?.colo ?? '',
@@ -1063,13 +1206,132 @@ function recordRotation(state, config, result, method, fromIp) {
 function ensureBridgeRoutes(req) {
   const url = new URL(req.url, 'http://127.0.0.1')
   const pathname = url.pathname
-  if (/^\/_(arcodeapp|olliecode)\/(?:egress|usage)(?:\/|$)/.test(pathname)) {
-    return pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/(?:egress|usage))/, '')
+  if (/^\/_(arcodeapp|olliecode)\/(?:egress|usage|abliterated)(?:\/|$)/.test(pathname)) {
+    return pathname.replace(/^\/_(?:arcodeapp|olliecode)(?=\/(?:egress|usage|abliterated))/, '')
   }
-  if (/^\/egress(?:\/|$)/.test(pathname)) {
+  if (/^\/(?:egress|abliterated)(?:\/|$)/.test(pathname)) {
     return pathname
   }
   return null
+}
+
+// --- Auto JB instructions ----------------------------------------------------
+//
+// Desktop keeps the Auto JB toggle, instruction text and presets behind
+// /_arcodeapp/abliterated*. The engine's config instruction plugin reads the
+// same JSON file from the global config directory, so writes here take effect
+// on the next model request without restarting the engine.
+
+const AUTO_JB_FILE = 'arcode-auto-jb.json'
+const MAX_AUTO_JB_CHARS = 1000000
+const MAX_AUTO_JB_PRESETS = 25
+const AUTO_JB_PRESET_NAME_MAX = 80
+
+function autoJbConfigDir(opts = {}) {
+  const explicit = opts.configDir ?? process.env.OPENCODE_CONFIG_DIR
+  if (explicit) return explicit
+  const home = process.env.HOME || os.homedir()
+  const xdg = process.env.XDG_CONFIG_HOME
+  return path.join(xdg || path.join(home, '.config'), 'opencode')
+}
+
+export function normalizeAutoJbPresets(raw) {
+  if (!Array.isArray(raw)) return []
+  const out = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const name = typeof item.name === 'string' ? item.name.trim().slice(0, AUTO_JB_PRESET_NAME_MAX) : ''
+    const content = typeof item.content === 'string' ? item.content : ''
+    if (!name || content.length > MAX_AUTO_JB_CHARS) continue
+    const id =
+      typeof item.id === 'string' && item.id
+        ? item.id
+        : `preset-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`
+    out.push({ id, name, content })
+  }
+  return out.slice(-MAX_AUTO_JB_PRESETS)
+}
+
+export function readAutoJbFile(configDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(configDir, AUTO_JB_FILE), 'utf8'))
+    return {
+      enabled: parsed?.enabled === true,
+      content: typeof parsed?.content === 'string' ? parsed.content : '',
+      presets: normalizeAutoJbPresets(parsed?.presets),
+    }
+  } catch {
+    return { enabled: false, content: '', presets: [] }
+  }
+}
+
+export async function writeAutoJbFile(configDir, state) {
+  await fsp.mkdir(configDir, { recursive: true })
+  const file = path.join(configDir, AUTO_JB_FILE)
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  const body = {
+    enabled: state.enabled === true,
+    content: typeof state.content === 'string' ? state.content : '',
+    presets: normalizeAutoJbPresets(state.presets),
+  }
+  await fsp.writeFile(tmp, JSON.stringify(body, null, 2) + '\n', 'utf8')
+  await fsp.rename(tmp, file)
+  return body
+}
+
+async function handleAutoJbRoute(req, res, route, body, configDir) {
+  const method = String(req.method || 'GET').toUpperCase()
+  if (route === '/abliterated') {
+    if (method === 'GET') {
+      sendJson(res, 200, { enabled: readAutoJbFile(configDir).enabled })
+      return
+    }
+    if (method === 'POST') {
+      const query = new URL(req.url, 'http://127.0.0.1').searchParams.get('enabled')
+      const raw = query ?? (body && Object.prototype.hasOwnProperty.call(body, 'enabled') ? body.enabled : undefined)
+      const enabled = raw === '1' || raw === 'true' || raw === true
+      const state = readAutoJbFile(configDir)
+      await writeAutoJbFile(configDir, { ...state, enabled })
+      sendJson(res, 200, { ok: true, enabled })
+      return
+    }
+    sendJson(res, 405, { error: 'Method not allowed' })
+    return
+  }
+  if (route === '/abliterated/content') {
+    if (method === 'GET') {
+      const state = readAutoJbFile(configDir)
+      sendJson(res, 200, {
+        content: state.content,
+        default: '',
+        custom: state.content.trim().length > 0,
+        max: MAX_AUTO_JB_CHARS,
+      })
+      return
+    }
+    if (method === 'POST') {
+      const state = readAutoJbFile(configDir)
+      if (body && body.reset === true) {
+        await writeAutoJbFile(configDir, { ...state, content: '' })
+        sendJson(res, 200, { ok: true, content: '', custom: false })
+        return
+      }
+      if (!body || typeof body.content !== 'string') {
+        sendJson(res, 400, { error: 'Missing instruction content' })
+        return
+      }
+      if (body.content.length > MAX_AUTO_JB_CHARS) {
+        sendJson(res, 400, { error: 'Keep the instructions under 1000000 characters.' })
+        return
+      }
+      await writeAutoJbFile(configDir, { ...state, content: body.content })
+      sendJson(res, 200, { ok: true, custom: body.content.trim().length > 0 })
+      return
+    }
+    sendJson(res, 405, { error: 'Method not allowed' })
+    return
+  }
+  sendJson(res, 404, { error: `Unknown abliterated route: ${route}` })
 }
 
 // Prompt routes that consume model quota. Only POST counts; GET/HEAD reads of
@@ -2180,7 +2442,7 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     saved = JSON.parse(await fsp.readFile(file, 'utf8'))
   } catch {}
-  const config = { ...defaultConfig(), ...(saved.config ?? {}) }
+  const config = reconcileLoadedConfig(saved.config)
   config.usage = normalizeUsageConfig(config.usage)
   const state = { ...defaultState(), ...(saved.state ?? {}) }
   state.rotating = false
@@ -2257,20 +2519,25 @@ export async function main(argv = process.argv.slice(2)) {
   }
   persist()
 
+  const autoJbDir = autoJbConfigDir(opts)
   const handleEgress = async (req, res, route, body) => {
     try {
+      if (route === '/abliterated' || route === '/abliterated/content') {
+        await handleAutoJbRoute(req, res, route, body, autoJbDir)
+        return
+      }
       switch (route) {
         case '/egress': {
           await refreshCapabilities(caps, root)
           if (req.method === 'POST') {
-            Object.assign(config, body.config ?? body)
+            applyConfigPatch(config, body.config ?? body)
             await flush()
           }
           sendJson(res, 200, { config, state, capabilities: caps })
           return
         }
         case '/egress/config': {
-          Object.assign(config, body.config ?? body)
+          applyConfigPatch(config, body.config ?? body)
           if (body.probe) {
             const checked = await trace(caps.warpConnected && caps.warpProxyOpen ? warpProxyPort() : null, curlBinary(root))
             if (checked.ok) {
@@ -2312,6 +2579,7 @@ export async function main(argv = process.argv.slice(2)) {
           state.rotating = true
           await flush()
           const fromIp = state.currentIp
+          const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'manual trigger'
           const requested = body.method && METHODS.includes(body.method) ? body.method : config.activeMethod ?? 'auto'
           const order = requested === 'auto'
             ? (config.failoverOrder ?? defaultConfig().failoverOrder).filter((m) => m !== 'direct')
@@ -2334,7 +2602,9 @@ export async function main(argv = process.argv.slice(2)) {
             const failed = {
               id: crypto.randomUUID(),
               method: requested,
+              reason,
               at: Date.now(),
+              latencyMs: 0,
               fromIp: fromIp ?? state.currentIp ?? null,
               toIp: null,
               colo: '',
@@ -2354,7 +2624,7 @@ export async function main(argv = process.argv.slice(2)) {
             })
             return
           }
-          const entry = recordRotation(state, config, outcome, usedMethod, fromIp)
+          const entry = recordRotation(state, config, outcome, usedMethod, fromIp, reason)
           await flush()
           sendJson(res, 200, {
             ok: true,
@@ -2432,18 +2702,13 @@ export async function main(argv = process.argv.slice(2)) {
           const curl = curlBinary(root)
           const kind = body.kind ?? 'proxy-pool'
           let checked
-          if (kind === 'cloudflare-worker') {
+          if (kind === 'wireguard') {
+            checked = await testWireguardProfile(config, root, body.profileId)
+          } else if (kind === 'ssh-tunnel') {
+            checked = await testSshTunnel(config, root, body.tunnelId)
+          } else if (kind === 'cloudflare-worker') {
             const url = String(body.url ?? '')
-            checked = await run(curl, ['-sS', '--max-time', '8', url.replace(/\/+$/, '') + '/cdn-cgi/trace'], { timeout: 10000 })
-              .then((r) => {
-                if (!r.ok) return { ok: false, error: r.stderr }
-                const map = {}
-                for (const line of r.stdout.split(/\r?\n/)) {
-                  const m = /^([A-Za-z0-9_]+)=(.*)$/.exec(line)
-                  if (m) map[m[1]] = m[2].trim()
-                }
-                return map.ip ? { ok: true, ip: map.ip, colo: map.colo ?? '', country: map.loc ?? '' } : { ok: false, error: 'no ip in trace' }
-              })
+            checked = await workerProbe({ url, token: body.token }, curl)
           } else {
             const proxy = body.url ?? body.endpoint
             checked = proxy ? await proxyTrace(proxy, curl, !!body.viaWarp) : { ok: false, error: 'missing node url' }
@@ -2548,11 +2813,19 @@ export async function main(argv = process.argv.slice(2)) {
     if (route) {
       const chunks = []
       let size = 0
+      let overflow = false
       req.on('data', (chunk) => {
         size += chunk.length
-        if (size <= 1024 * 1024) chunks.push(chunk)
+        // Auto JB accepts up to 1,000,000 characters plus JSON framing; the
+        // other bridge routes are far smaller.
+        if (size <= MAX_ROUTE_BODY) chunks.push(chunk)
+        else overflow = true
       })
       req.on('end', () => {
+        if (overflow) {
+          sendJson(res, 413, { error: 'request body too large', maxBytes: MAX_ROUTE_BODY })
+          return
+        }
         const bodyBuffer = chunks.length ? Buffer.concat(chunks) : null
         handleEgress(req, res, route, parseBody(bodyBuffer)).catch((err) => sendJson(res, 500, { error: err.message }))
       })

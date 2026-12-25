@@ -52,8 +52,31 @@ startup. Configure egress through the control routes below.
 ## Control routes and inbound authentication
 
 - `GET /health` returns backend mode, active profile, configured profile names, and egress status.
-- `GET /egress`, `POST /egress/config`, `POST /egress/probe`, `POST /egress/rotate`, and the remaining egress routes work under both `/egress/*` and the desktop `/_arcodeapp/egress*` prefix.
+- `GET /egress`, `POST /egress/config`, `POST /egress/probe`, `POST /egress/rotate`, and the remaining egress routes work under `/egress/*`, `/_arcodeapp/egress*` and `/_olliecode/egress*`. The same dual-prefix handling applies to `/usage/*` and `/abliterated*`.
 - Passing `--server-key <key>` (or setting `ARCODE_BACKEND_SERVER_KEY`) requires clients to present that key via `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, or `x-arcode-key`.
+- The route body limit is 4 MiB so Auto JB instruction content (up to 1,000,000 characters) fits alongside its JSON framing.
+
+## Auto JB instruction routes
+
+The bridge mirrors the desktop Auto JB endpoints and stores state in
+`arcode-auto-jb.json` under the opencode config directory. Resolution order:
+`--config-dir <dir>`, then `$OPENCODE_CONFIG_DIR`, then
+`$XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`.
+
+| Route | Method | Body / query | Response |
+| --- | --- | --- | --- |
+| `/abliterated` | GET | — | `{enabled}` |
+| `/abliterated` | POST | `?enabled=<0\|1>` or `{enabled: boolean}` | `{ok, enabled}` |
+| `/abliterated/content` | GET | — | `{content, default: "", custom, max: 1000000}` |
+| `/abliterated/content` | POST | `{content}` or `{reset: true}` | `{ok, custom}` (or `{ok, content: "", custom: false}` on reset) |
+
+Each route is available as `/abliterated*`, `/_arcodeapp/abliterated*` and
+`/_olliecode/abliterated*`. Content longer than 1,000,000 characters returns
+HTTP 400 with `Keep the instructions under 1000000 characters.` Writes are
+atomic and preserve the existing `presets` array in the state file, so TUI
+presets survive bridge writes. The engine's config instruction plugin reads the
+same file and injects the instruction set while Auto JB is enabled, replacing
+workspace `AGENTS.md` for model requests.
 
 ## Exporting a stripped standalone directory
 

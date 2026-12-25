@@ -26,7 +26,7 @@ const FORBIDDEN_NAMES = new Set([
 const FORBIDDEN_DIRS = new Set(['license-server'])
 const MAX_BYTES = 100 * 1024 * 1024
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'app', 'build'])
-const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt', '.sh'])
+const TEXT_EXT = new Set(['.md', '.js', '.mjs', '.cjs', '.json', '.yml', '.yaml', '.ps1', '.iss', '.txt', '.sh', '.py'])
 
 const REQUIRED = [
   'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md',
@@ -38,11 +38,13 @@ const REQUIRED = [
   'scripts/package-release-linux.sh', 'scripts/fetch-engine.mjs',
   'scripts/test-service-shim.mjs', 'scripts/test-egress-bridge.mjs',
   'scripts/build-termux.sh', 'scripts/verify-termux.sh', 'scripts/termux-opentui-alias.mjs',
+  'scripts/termux_pty.py', 'scripts/test-termux-limit-bypass.py', 'scripts/test-termux-parity-tui.py',
   'packaging/stock-engine-service.js',
   'packaging/egress-bridge.mjs',
   'packaging/bridge-app/main.js',
   'packaging/bridge-app/package.json',
   'packaging/patches/opencode-termux.patch',
+  'packaging/patches/opencode-arcode-parity.patch',
   'launcher/linux/arcode', 'launcher/termux/arcode',
   'installer/arcode-opensource.iss',
   'installer/linux/ai.arcode.desktop', 'installer/linux/ai.arcode.desktop.metainfo.xml',
@@ -196,16 +198,39 @@ if (fs.existsSync(rendererAssets)) {
 // 8. Termux source build: the Android build patch, source-build script and
 //    isolated launcher must stay wired together.
 const termuxPatch = path.join(root, 'packaging', 'patches', 'opencode-termux.patch')
+const termuxParityPatch = path.join(root, 'packaging', 'patches', 'opencode-arcode-parity.patch')
 const termuxBuild = path.join(root, 'scripts', 'build-termux.sh')
 const termuxAlias = path.join(root, 'scripts', 'termux-opentui-alias.mjs')
 const termuxLauncher = path.join(root, 'launcher', 'termux', 'arcode')
 const termuxVerify = path.join(root, 'scripts', 'verify-termux.sh')
+const termuxBridge = path.join(root, 'packaging', 'egress-bridge.mjs')
+const termuxPty = path.join(root, 'scripts', 'termux_pty.py')
+const termuxLimitBypass = path.join(root, 'scripts', 'test-termux-limit-bypass.py')
+const termuxParityTui = path.join(root, 'scripts', 'test-termux-parity-tui.py')
 const termuxParts = [
   [termuxPatch, ['{ os: "android", arch: "arm64" }', 'parcel-watcher-unavailable-on-android', 'iroh']],
-  [termuxBuild, ['OPENCODE_TARGET=android-arm64', 'packaging/patches/opencode-termux.patch', 'scripts/termux-opentui-alias.mjs', 'ARCODE_ANDROIDTUI_VERSION', 'bun install --ignore-scripts']],
+  [termuxParityPatch, [
+    'arcode-auto-jb.json', 'ARCODE_TERMUX_LOCAL_SERVER',
+    'packages/tui/src/feature-plugins/system/arcode-parity.tsx',
+    'packages/tui/src/feature-plugins/system/arcode-parity-shared.ts',
+    'packages/tui/src/feature-plugins/system/arcode-parity-auto-jb.tsx',
+    'packages/tui/src/feature-plugins/system/arcode-parity-shield.tsx',
+    'slash: { name: "autojb"', 'slash: { name: "shield"', 'slash: { name: "reset-limit"',
+    'quick pill rotation', 'Instruction set:', 'Usage Shield & Auto-Reset',
+    'Paste WireGuard .conf', 'Reset Arcode usage limits automatically',
+  ]],
+  [termuxBuild, ['OPENCODE_TARGET=android-arm64', 'packaging/patches/*.patch', 'scripts/termux-opentui-alias.mjs', 'ARCODE_ANDROIDTUI_VERSION', 'bun install --ignore-scripts']],
   [termuxAlias, ['@androidtui', 'workspaces', 'catalog']],
-  [termuxLauncher, ['ARCODE_TERMUX_ROOT', 'XDG_STATE_HOME', 'OPENCODE_DISABLE_AUTOUPDATE']],
-  [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT', '@androidtui/core-android']],
+  [termuxLauncher, ['ARCODE_TERMUX_ROOT', 'XDG_STATE_HOME', 'OPENCODE_DISABLE_AUTOUPDATE', 'ARCODE_BRIDGE_URL', 'ARCODE_TERMUX_LOCAL_SERVER', 'egress-bridge.mjs']],
+  [termuxBridge, [
+    'abliterated', 'arcode-auto-jb.json', 'MAX_AUTO_JB_CHARS = 1000000', '--config-dir',
+    'recordRotation', '/egress/test-node', '/egress/clear-history', '/egress/clear-burnt',
+    '/egress/harvest', 'latencyMs',
+  ]],
+  [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT', '@androidtui/core-android', 'ARCODE_BRIDGE_URL', 'abliterated', 'quick pill rotation', 'clear-history']],
+  [termuxPty, ['TtySession', 'wait_for', 'service_responds', 'start_server']],
+  [termuxLimitBypass, ['FreeUsageLimitError', 'AUTOJB-MARKER', 'cloudflare-worker', 'AGENTS.md']],
+  [termuxParityTui, ['quick pill rotation', 'Parity Preset', 'Usage Shield & Auto-Reset', 'Clear Log', 'Paste WireGuard']],
 ]
 const termuxMissing = []
 for (const [file, needles] of termuxParts) {

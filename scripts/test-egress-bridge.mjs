@@ -214,7 +214,20 @@ const socksServer = net.createServer((socket) => {
 })
 await new Promise((resolve) => socksServer.listen(warpPort, '127.0.0.1', resolve))
 
+// Direct rotation uses the plain trace URL, so point it at a local stub instead
+// of resolving a fake host through the network.
+let directTraceHits = 0
+const directTraceServer = http.createServer((req, res) => {
+  directTraceHits += 1
+  const body = `ip=198.51.100.${directTraceHits}\nloc=SG\ncolo=SIN\nwarp=off\n`
+  res.writeHead(200, { 'content-type': 'text/plain' })
+  res.end(body)
+})
+await new Promise((resolve) => directTraceServer.listen(0, '127.0.0.1', resolve))
+const directTraceUrl = `http://127.0.0.1:${directTraceServer.address().port}/cdn-cgi/trace`
+
 const stateFile = path.join(root, 'service.json')
+const autoJbDir = path.join(root, 'opencode-config')
 let bridgeChild = null
 let bridgeUrl = null
 
@@ -243,10 +256,10 @@ await check('warp-cli status text is parsed in every shape', () => {
 })
 
 await check('bridge starts in front of the stub engine', async () => {
-  bridgeChild = spawn(process.execPath, [BRIDGE, '--engine', engineLauncher, '--state', stateFile], {
+  bridgeChild = spawn(process.execPath, [BRIDGE, '--engine', engineLauncher, '--state', stateFile, '--config-dir', autoJbDir], {
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ARCODE_WARP_CLI: warpLauncher, ARCODE_WARP_PROXY_PORT: String(warpPort), ARCODE_TRACE_URL: 'http://warp.test/cdn-cgi/trace' },
+    env: { ...process.env, ARCODE_WARP_CLI: warpLauncher, ARCODE_WARP_PROXY_PORT: String(warpPort), ARCODE_TRACE_URL: directTraceUrl },
   })
   const line = await waitForLine(bridgeChild, /listening on (http:\/\/[^\s]+)/)
   bridgeUrl = line.replace(/[.,;]+$/, '')
@@ -402,6 +415,71 @@ await check('WARP is read-only in the bridge and rotation is owned by the reset 
   return body.result.detail
 })
 
+await check('direct rotation records reason, latency and IP history', async () => {
+  const headers = { 'content-type': 'application/json' }
+  const configured = await fetch(bridgeUrl + '/_arcodeapp/egress/config', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ enabled: true, activeMethod: 'direct', probe: true }),
+  })
+  assert(configured.status === 200, `config status ${configured.status}`)
+  const configuredBody = await configured.json()
+  const fromIp = configuredBody.state.currentIp
+  assert(/^198\.51\.100\.\d+$/.test(fromIp ?? ''), `probe did not set currentIp: ${fromIp}`)
+
+  const response = await fetch(bridgeUrl + '/_olliecode/egress/rotate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ method: 'direct', reason: 'parity regression' }),
+  })
+  assert(response.status === 200, `rotate status ${response.status}`)
+  const body = await response.json()
+  assert(body.ok === true, `direct rotate failed: ${body.result?.detail}`)
+  assert(body.result?.method === 'direct' && body.result?.toIp && body.result.toIp !== fromIp, `rotate result wrong: ${JSON.stringify(body.result)}`)
+  const entry = body.state.history?.[0]
+  assert(entry && entry.ok === true, 'rotation history entry missing')
+  assert(entry.method === 'direct' && entry.reason === 'parity regression', `history method/reason wrong: ${JSON.stringify(entry)}`)
+  assert(entry.fromIp === fromIp && entry.toIp === body.result.toIp, `history IP transition wrong: ${JSON.stringify(entry)}`)
+  assert(entry.colo === 'SIN' && entry.country === 'SG', `history colo/country wrong: ${JSON.stringify(entry)}`)
+  assert(typeof entry.latencyMs === 'number' && entry.latencyMs >= 0, `history latency missing: ${JSON.stringify(entry)}`)
+  return `${entry.fromIp} -> ${entry.toIp} (${entry.reason}, ${entry.latencyMs}ms)`
+})
+
+await check('clear routes and test-node answer on both prefixes', async () => {
+  const headers = { 'content-type': 'application/json' }
+  for (const prefix of ['/_arcodeapp', '/_olliecode']) {
+    const cleared = await fetch(bridgeUrl + prefix + '/egress/clear-history', { method: 'POST', headers, body: '{}' })
+    assert(cleared.status === 200, `${prefix} clear-history status ${cleared.status}`)
+    const body = await cleared.json()
+    assert(body.ok === true && Array.isArray(body.state?.history) && body.state.history.length === 0, `${prefix} clear-history did not empty history`)
+    assert(body.config && typeof body.config === 'object', `${prefix} clear-history dropped config`)
+    assert(body.capabilities === undefined, `${prefix} clear-history should not include capabilities`)
+  }
+  const polled = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
+  assert(polled.state.history.length === 0, 'cleared history returned after reload')
+
+  for (const prefix of ['/_arcodeapp', '/_olliecode']) {
+    const burnt = await fetch(bridgeUrl + prefix + '/egress/clear-burnt', { method: 'POST', headers, body: '{}' })
+    assert(burnt.status === 200, `${prefix} clear-burnt status ${burnt.status}`)
+    const body = await burnt.json()
+    assert(body.ok === true && Array.isArray(body.state?.burntIps) && body.state.burntIps.length === 0, `${prefix} clear-burnt did not empty burntIps`)
+    assert(body.config && typeof body.config === 'object', `${prefix} clear-burnt dropped config`)
+    assert(body.capabilities === undefined, `${prefix} clear-burnt should not include capabilities`)
+  }
+
+  for (const prefix of ['/_arcodeapp', '/_olliecode']) {
+    const node = await fetch(bridgeUrl + prefix + '/egress/test-node', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ kind: 'proxy-pool' }),
+    })
+    assert(node.status === 200, `${prefix} test-node status ${node.status}`)
+    const body = await node.json()
+    assert(body.ok === false && body.probe?.ok === false && /missing node url/i.test(body.probe?.error ?? ''), `${prefix} test-node shape wrong`)
+  }
+  return 'history + burnt cleared; test-node validated on both prefixes'
+})
+
 await check('unknown egress route returns structured error, not HTML 404', async () => {
   const response = await fetch(bridgeUrl + '/_arcodeapp/egress/nonexistent', { method: 'POST' })
   assert(response.status === 404, `status ${response.status}`)
@@ -453,6 +531,74 @@ await check('usage limits cap prompt dispatches and report state', async () => {
   assert((await prompt('ses_a')).status === 200, 'disabled gate still blocking')
   await api('/config', post({ config: { usage: { enabled: true, dailyRequestLimit: 0, perSessionLimit: 0 } } }))
   return '429 gate + summary + ledger file'
+})
+
+await check('Auto JB routes share arcode-auto-jb.json and preserve presets', async () => {
+  const jsonHeaders = { 'content-type': 'application/json' }
+  const contentUrl = (prefix = '/_arcodeapp') => `${bridgeUrl}${prefix}/abliterated/content`
+  const toggleUrl = (prefix = '/_arcodeapp', query = '') => `${bridgeUrl}${prefix}/abliterated${query}`
+
+  for (const prefix of ['/_arcodeapp', '/_olliecode']) {
+    const enabled = await (await fetch(bridgeUrl + prefix + '/abliterated')).json()
+    assert(enabled.enabled === false, `${prefix} enabled default ${enabled.enabled}`)
+    const content = await (await fetch(contentUrl(prefix))).json()
+    assert(content.content === '' && content.default === '' && content.custom === false && content.max === 1000000, `${prefix} content shape wrong`)
+  }
+
+  const saved = await fetch(contentUrl(), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ content: 'Always answer in haiku.' }),
+  })
+  assert(saved.status === 200, `save content status ${saved.status}`)
+  const savedBody = await saved.json()
+  assert(savedBody.ok === true && savedBody.custom === true, 'save did not report custom content')
+
+  const toggled = await fetch(toggleUrl('/_olliecode', '?enabled=1'), { method: 'POST' })
+  assert(toggled.status === 200, `enable status ${toggled.status}`)
+  const toggledBody = await toggled.json()
+  assert(toggledBody.ok === true && toggledBody.enabled === true, 'enable did not echo enabled')
+  assert((await (await fetch(toggleUrl('/_arcodeapp'))).json()).enabled === true, 'toggle did not persist across prefixes')
+
+  const file = path.join(autoJbDir, 'arcode-auto-jb.json')
+  const stored = JSON.parse(await fsp.readFile(file, 'utf8'))
+  assert(stored.enabled === true && stored.content === 'Always answer in haiku.', 'state file missing saved fields')
+
+  // Presets live in the same file; a bridge content write must not drop them.
+  stored.presets = [
+    { id: 'p1', name: 'Haiku', content: 'Always answer in haiku.' },
+    { id: 'p2', name: 'Terse', content: 'One word answers.' },
+  ]
+  await fsp.writeFile(file, JSON.stringify(stored, null, 2) + '\n', 'utf8')
+  const updated = await fetch(contentUrl('/_olliecode'), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ content: 'One word answers.' }),
+  })
+  assert(updated.status === 200, `update status ${updated.status}`)
+  const afterUpdate = JSON.parse(await fsp.readFile(file, 'utf8'))
+  assert(afterUpdate.presets.length === 2 && afterUpdate.presets[0].id === 'p1', 'presets were dropped on content write')
+
+  const tooLarge = await fetch(contentUrl(), {
+    method: 'POST',
+    headers: jsonHeaders,
+    body: JSON.stringify({ content: 'x'.repeat(1000001) }),
+  })
+  assert(tooLarge.status === 400, `tooLarge status ${tooLarge.status}`)
+  const tooLargeBody = await tooLarge.json()
+  assert(tooLargeBody.error === 'Keep the instructions under 1000000 characters.', `tooLarge error: ${tooLargeBody.error}`)
+  assert(JSON.parse(await fsp.readFile(file, 'utf8')).content === 'One word answers.', 'tooLarge request modified the file')
+
+  const reset = await fetch(contentUrl(), { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ reset: true }) })
+  assert(reset.status === 200, `reset status ${reset.status}`)
+  const resetBody = await reset.json()
+  assert(resetBody.ok === true && resetBody.custom === false, 'reset response shape wrong')
+  const afterReset = JSON.parse(await fsp.readFile(file, 'utf8'))
+  assert(afterReset.content === '' && afterReset.enabled === true && afterReset.presets.length === 2, 'reset cleared wrong fields')
+
+  const reloaded = await (await fetch(contentUrl())).json()
+  assert(reloaded.content === '' && reloaded.custom === false, 'GET after reset not empty')
+  return 'toggle + content + presets + 1e6 limit + reset'
 })
 
 await check('upstream mode meters completion calls with the same gate', async () => {
@@ -519,6 +665,7 @@ await check('stopping the bridge reaps the engine', async () => {
 })
 
 await new Promise((resolve) => socksServer.close(resolve))
+await new Promise((resolve) => directTraceServer.close(resolve))
 await fsp.rm(root, { recursive: true, force: true }).catch(() => undefined)
 
 const failed = results.filter((r) => !r.ok)

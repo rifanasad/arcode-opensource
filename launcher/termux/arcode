@@ -6,11 +6,20 @@
 # private XDG root by default so the live opencode service keeps its own
 # service.json and database.
 #
+# For an interactive TUI launch the launcher starts (or reuses) the local
+# egress bridge in engine mode and points the engine at it with --server. That
+# gives the TUI the desktop Arcode routes: Auto JB instructions, Usage Shield,
+# auto-rotate on limit, auto-resume chat and IP rotation. Non-interactive
+# commands (serve, run, auth, --version, --help, an explicit --server or
+# --standalone) pass straight through to the engine.
+#
 # Overrides (all optional):
 #   ARCODE_TERMUX_ROOT=/path         private state root (default ~/.local/share/arcode-termux)
 #   ARCODE_TERMUX_SHARE_OPENCODE=1   use the normal ~/.config/opencode and ~/.local/share/opencode dirs
 #   ARCODE_TERMUX_ENGINE=/path       run another engine binary
 #   ARCODE_TERMUX_AUTOUPDATE=1       keep the engine's background update checks enabled
+#   ARCODE_TERMUX_NO_BRIDGE=1        skip the egress bridge and run the engine directly
+#   ARCODE_BRIDGE_URL=http://...     reuse an already running bridge instead of starting one
 #   OPENCODE_DISABLE_MODELS_FETCH=1  skip the remote model catalog fetch
 set -eu
 
@@ -49,6 +58,105 @@ fi
 if [ "${ARCODE_TERMUX_AUTOUPDATE:-0}" != "1" ]; then
     : "${OPENCODE_DISABLE_AUTOUPDATE:=1}"
     export OPENCODE_DISABLE_AUTOUPDATE
+fi
+
+# Classify the invocation. Subcommands, metadata flags and an explicit server
+# or standalone mode never use the TUI bridge.
+passthrough=0
+skip_value=0
+for arg in "$@"; do
+    if [ "$skip_value" = "1" ]; then
+        skip_value=0
+        continue
+    fi
+    case $arg in
+        --server) passthrough=1; skip_value=1 ;;
+        --server=*) passthrough=1 ;;
+        --standalone|--version|-v|--help|-h) passthrough=1 ;;
+        -s|--session|-p|--prompt) skip_value=1 ;;
+        upgrade|update|uninstall|acp|api|debug|auth|login|mcp|plugin|models|stats|mini|run|session|service|reload|machine|pair|serve)
+            passthrough=1
+            ;;
+    esac
+done
+
+if [ "$passthrough" = "1" ]; then
+    exec "$engine" "$@"
+fi
+
+bridge_url=${ARCODE_BRIDGE_URL:-}
+bridge_pid=
+bridge_owned=0
+
+cleanup() {
+    if [ "$bridge_owned" = "1" ] && [ -n "$bridge_pid" ]; then
+        kill "$bridge_pid" 2>/dev/null || true
+        wait "$bridge_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_bridge() {
+    node -e '
+const fs = require("fs")
+const [lockFile, childPid, timeoutMs] = process.argv.slice(1)
+const deadline = Date.now() + Number(timeoutMs || 30000)
+const alive = (pid) => {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  try { process.kill(n, 0); return true } catch (e) { return Boolean(e && e.code === "EPERM") }
+}
+const childAlive = () => {
+  try { process.kill(Number(childPid), 0); return true } catch (e) { return Boolean(e && e.code === "EPERM") }
+}
+const tick = () => {
+  let saved = null
+  try { saved = JSON.parse(fs.readFileSync(lockFile, "utf8")) } catch {}
+  if (saved && typeof saved.url === "string" && saved.url && alive(saved.pid)) {
+    process.stdout.write(saved.url + " " + saved.pid + "\n")
+    process.exit(0)
+  }
+  if (!childAlive()) process.exit(1)
+  if (Date.now() >= deadline) process.exit(1)
+  setTimeout(tick, 100)
+}
+tick()
+' "$1" "$2" "${3:-30000}" 2>/dev/null
+}
+
+if [ -z "$bridge_url" ] && [ "${ARCODE_TERMUX_NO_BRIDGE:-0}" != "1" ] \
+    && [ -f "$root/packaging/egress-bridge.mjs" ] && command -v node >/dev/null 2>&1; then
+    bridge_dir=${XDG_STATE_HOME:-${HOME:-/data/data/com.termux/files/home}/.local/state}/arcode-backend
+    mkdir -p -- "$bridge_dir" 2>/dev/null || true
+    bridge_state=$bridge_dir/engine.json
+    bridge_lock=$bridge_dir/bridge.json
+    bridge_log=$bridge_dir/bridge.log
+    node "$root/packaging/egress-bridge.mjs" --engine "$engine" --state "$bridge_state" >"$bridge_log" 2>&1 &
+    bridge_pid=$!
+    bridge_info=$(wait_bridge "$bridge_lock" "$bridge_pid" 30000) || bridge_info=
+    if [ -n "$bridge_info" ]; then
+        bridge_url=${bridge_info%% *}
+        bridge_owner=${bridge_info#* }
+        if [ "$bridge_owner" = "$bridge_pid" ]; then
+            bridge_owned=1
+        fi
+    else
+        kill "$bridge_pid" 2>/dev/null || true
+        wait "$bridge_pid" 2>/dev/null || true
+        bridge_pid=
+    fi
+fi
+
+if [ -n "$bridge_url" ]; then
+    export ARCODE_BRIDGE_URL=$bridge_url
+    export ARCODE_TERMUX_LOCAL_SERVER=1
+    set +e
+    "$engine" --server "$bridge_url" "$@"
+    code=$?
+    set -e
+    exit "$code"
 fi
 
 exec "$engine" "$@"

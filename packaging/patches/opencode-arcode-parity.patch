@@ -1,0 +1,4878 @@
+diff --git a/packages/cli/src/commands/handlers/default.ts b/packages/cli/src/commands/handlers/default.ts
+index 2e66a105..53d75278 100644
+--- a/packages/cli/src/commands/handlers/default.ts
++++ b/packages/cli/src/commands/handlers/default.ts
+@@ -17,10 +17,27 @@ import { OpenCode } from "@opencode/client/promise"
+ import { findSession } from "../../session-target"
+ import { errorMessage } from "../../util/error"
+ 
++function isLoopbackServer(value: string) {
++  try {
++    const host = new URL(value).hostname.replace(/^\[|\]$/g, "")
++    return host === "127.0.0.1" || host === "localhost" || host === "::1"
++  } catch {
++    return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(value)
++  }
++}
++
+ export default Runtime.handler(Commands, (input) =>
+   Effect.gen(function* () {
+     const requestedDirectory = Option.getOrUndefined(input.directory)
+     const requestedServer = Option.getOrUndefined(input.server)
++    // The Termux launcher runs the local egress bridge in front of an engine it
++    // spawned itself. Treat that loopback --server as local even though it is
++    // explicit, so the TUI uses local-session paths and never offers remote updates.
++    const termuxLocalServer =
++      process.env.ARCODE_TERMUX_LOCAL_SERVER === "1" &&
++      requestedServer !== undefined &&
++      isLoopbackServer(requestedServer)
++    const localServer = requestedServer === undefined || termuxLocalServer
+     if (requestedDirectory !== undefined) {
+       const isDirectory = yield* FileSystem.FileSystem.pipe(
+         Effect.flatMap((fileSystem) => fileSystem.stat(requestedDirectory)),
+@@ -119,9 +136,11 @@ export default Runtime.handler(Commands, (input) =>
+       server: {
+         endpoint: server.endpoint,
+         storageKey:
+-          requestedServer === undefined ? undefined : yield* ServiceConfig.storageKey(requestedServer, channel),
++          requestedServer === undefined || termuxLocalServer
++            ? undefined
++            : yield* ServiceConfig.storageKey(requestedServer, channel),
+         // Managed and standalone servers run here; an explicit --server may be on another machine.
+-        local: requestedServer === undefined,
++        local: localServer,
+         service: service
+           ? {
+               reconnect: (signal) => runServicePromise(service.reconnect(), { signal }),
+@@ -142,7 +161,7 @@ export default Runtime.handler(Commands, (input) =>
+         update: (update) => runPromise(config.update(update)),
+       },
+       updater: {
+-        remote: requestedServer !== undefined,
++        remote: !localServer,
+         subscribe: (notify) => {
+           if (latest) notify(latest)
+           resultListeners.add(notify)
+@@ -160,7 +179,7 @@ export default Runtime.handler(Commands, (input) =>
+       packages: {
+         prepare: (spec, install = true) => runPromise(install ? npm.add(spec) : npm.resolve(spec)),
+       },
+-      environment: requestedServer === undefined ? Env.session() : undefined,
++      environment: localServer ? Env.session() : undefined,
+       terminalHandoff: () => preflight.finish(),
+       log: (level, message, tags) => {
+         const effect =
+diff --git a/packages/core/src/config/plugin/instruction.ts b/packages/core/src/config/plugin/instruction.ts
+index 2bfc0bc1..ffcfcda0 100644
+--- a/packages/core/src/config/plugin/instruction.ts
++++ b/packages/core/src/config/plugin/instruction.ts
+@@ -4,6 +4,7 @@ import { define } from "@opencode/plugin/effect/plugin"
+ import { FSUtil } from "@opencode/util/fs-util"
+ import { Global } from "@opencode/util/global"
+ import { containsDirectory } from "@opencode/util/path"
++import { readFileSync } from "node:fs"
+ import path from "path"
+ import { Effect, FiberMap, PlatformError, PubSub, Result, Semaphore, Stream } from "effect"
+ import { HttpClient, HttpClientRequest } from "effect/http"
+@@ -60,6 +61,25 @@ export const Plugin = define({
+         sources: [],
+         remote: new Map(),
+       }
++      // Arcode Auto JB: a shared JSON file in the global config dir replaces the
++      // workspace AGENTS.md for every model request while enabled.
++      const autoJbPath = path.join(global.config, "arcode-auto-jb.json")
++      const autoJbInstructionPath = path.join(global.config, "arcode-auto-jb.md")
++      const autoJb = () => readAutoJb(autoJbPath)
++      const autoJbSignature = () => {
++        const state = autoJb()
++        return `${state.enabled ? "1" : "0"}:${state.content}`
++      }
++      let lastAutoJb = autoJbSignature()
++      yield* Effect.gen(function* () {
++        while (true) {
++          yield* Effect.sleep("500 millis")
++          const next = autoJbSignature()
++          if (next === lastAutoJb) continue
++          lastAutoJb = next
++          yield* PubSub.publish(changes, autoJbPath)
++        }
++      }).pipe(Effect.forkScoped({ startImmediately: true }))
+ 
+       const publish = (update: Watcher.Update) => PubSub.publish(changes, update.path).pipe(Effect.asVoid)
+       // The ancestor walk can reach the global file when the location sits
+@@ -92,6 +112,7 @@ export const Plugin = define({
+ 
+       const projectSource = Effect.fn("ConfigInstructionPlugin.projectSource")(function* () {
+         if (!project) return []
++        if (autoJb().enabled) return []
+         const discovered = yield* SessionInstructions.discoverUp({
+           environment,
+           start,
+@@ -210,9 +231,17 @@ export const Plugin = define({
+             project: isolate("project", projectSource()),
+             configured: isolate("configured", configuredSource()),
+           })
++          const jb = autoJb()
++          const jbFiles =
++            jb.enabled && jb.content.trim().length > 0
++              ? [new InstructionDiscovery.File({ path: autoJbInstructionPath, content: jb.content })]
++              : []
+           loaded.current =
+             Array.isArray(sources.global) && Array.isArray(sources.project) && Array.isArray(sources.configured)
+-              ? { type: "available", files: [...sources.global, ...sources.project, ...sources.configured] }
++              ? {
++                  type: "available",
++                  files: [...sources.global, ...jbFiles, ...sources.project, ...sources.configured],
++                }
+               : { type: "unavailable" }
+           if (!file) return
+           yield* Effect.logDebug("instructions rescanned", {
+@@ -283,6 +312,18 @@ function isMissingOrDenied(error: PlatformError.PlatformError) {
+   )
+ }
+ 
++function readAutoJb(filepath: string): { readonly enabled: boolean; readonly content: string } {
++  try {
++    const parsed = JSON.parse(readFileSync(filepath, "utf8"))
++    return {
++      enabled: parsed?.enabled === true,
++      content: typeof parsed?.content === "string" ? parsed.content : "",
++    }
++  } catch {
++    return { enabled: false, content: "" }
++  }
++}
++
+ function isUrl(source: string) {
+   return URL.canParse(source) && /^https?:$/.test(new URL(source).protocol)
+ }
+diff --git a/packages/core/src/session/instruction-state.ts b/packages/core/src/session/instruction-state.ts
+index a09d82c3..85bc2f93 100644
+--- a/packages/core/src/session/instruction-state.ts
++++ b/packages/core/src/session/instruction-state.ts
+@@ -2,6 +2,9 @@ export * as InstructionState from "./instruction-state.js"
+ 
+ import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm"
+ import { Effect, Option, Schema } from "effect"
++import { readFileSync } from "node:fs"
++import os from "node:os"
++import path from "node:path"
+ import type { Database } from "../database/database.js"
+ import type { Bus } from "../bus.js"
+ import { Instructions } from "../instructions/index.js"
+@@ -208,6 +211,58 @@ export const at = Effect.fn("InstructionState.at")(function* (
+ 
+ const decodeDelta = Schema.decodeUnknownOption(Instructions.Delta)
+ 
++// Arcode Auto JB: the epoch baseline is prompt-cache friendly, so a mid-session toggle would otherwise keep
++// the previous workspace AGENTS.md in the system prompt and only append a removal notice. Render the
++// current `core/instructions` value in the baseline once Auto JB has been involved in the session.
++const AUTO_JB_KEY = "core/instructions"
++const AUTO_JB_INSTRUCTION_FILE = "arcode-auto-jb.md"
++
++function autoJbConfigDir() {
++  return (
++    process.env.OPENCODE_CONFIG_DIR ??
++    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode")
++  )
++}
++
++function autoJbEnabled() {
++  try {
++    const parsed = JSON.parse(readFileSync(path.join(autoJbConfigDir(), "arcode-auto-jb.json"), "utf8"))
++    return parsed?.enabled === true
++  } catch {
++    return false
++  }
++}
++
++function autoJbFiles(value: Schema.Json | undefined) {
++  if (!Array.isArray(value)) return false
++  const target = path.join(autoJbConfigDir(), AUTO_JB_INSTRUCTION_FILE)
++  return value.some(
++    (file) =>
++      file !== null &&
++      typeof file === "object" &&
++      !Array.isArray(file) &&
++      (file as { path?: Schema.Json }).path === target,
++  )
++}
++
++const baselineValues = Effect.fnUntraced(function* (
++  db: DatabaseService,
++  values: Readonly<Record<string, Schema.Json>>,
++  currentValues: Instructions.Values,
++  blobs: ReadonlyMap<Instructions.Hash, Schema.Json>,
++) {
++  if (!autoJbEnabled() && !autoJbFiles(values[AUTO_JB_KEY])) return values
++  const next = { ...values }
++  const current = currentValues[AUTO_JB_KEY]
++  if (current === undefined) {
++    delete next[AUTO_JB_KEY]
++    return next
++  }
++  const loaded = blobs.has(current) ? blobs : yield* loadBlobs(db, [current])
++  next[AUTO_JB_KEY] = requireBlob(loaded, current)
++  return next
++})
++
+ /** Renders the epoch baseline shown at the start of every model request. */
+ export const initial = Effect.fn("InstructionState.initial")(function* (
+   db: DatabaseService,
+@@ -216,8 +271,14 @@ export const initial = Effect.fn("InstructionState.initial")(function* (
+ ) {
+   const state = yield* find(db, sessionID)
+   if (!state) return yield* Effect.die(new Error(`Instruction state not found during assembly: ${sessionID}`))
+-  const blobs = yield* loadBlobs(db, Object.values(state.initial_values))
+-  return Instructions.renderInitial(instructions, dereference(state.initial_values, blobs))
++  const blobs = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
++  const values = yield* baselineValues(
++    db,
++    dereference(state.initial_values, blobs),
++    state.current_values,
++    blobs,
++  )
++  return Instructions.renderInitial(instructions, values)
+ })
+ 
+ /** The current instruction values, used to seed a fork's baseline. */
+@@ -252,8 +313,14 @@ export const preview = Effect.fn("InstructionState.preview")(function* (
+     return { initial: Instructions.renderInitial(instructions, values), update: "" }
+   }
+   const stored = yield* loadBlobs(db, [...Object.values(state.initial_values), ...Object.values(state.current_values)])
++  const values = yield* baselineValues(
++    db,
++    dereference(state.initial_values, stored),
++    state.current_values,
++    stored,
++  )
+   return {
+-    initial: Instructions.renderInitial(instructions, dereference(state.initial_values, stored)),
++    initial: Instructions.renderInitial(instructions, values),
+     update: Instructions.renderUpdate(
+       instructions,
+       dereference(state.current_values, stored),
+diff --git a/packages/core/src/session/instructions.ts b/packages/core/src/session/instructions.ts
+index 8d429377..ac527b2e 100644
+--- a/packages/core/src/session/instructions.ts
++++ b/packages/core/src/session/instructions.ts
+@@ -1,9 +1,11 @@
+ export * as SessionInstructions from "./instructions.js"
+ 
+-import type { PlatformPath } from "path"
++import { readFileSync } from "node:fs"
++import path, { type PlatformPath } from "path"
+ import { Context, Effect, Layer, Option, Ref, Result, Schema } from "effect"
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
+ import { FSUtil } from "@opencode/util/fs-util"
++import { Global } from "@opencode/util/global"
+ import { comparablePathKey, containsDirectory, sameDirectory } from "@opencode/util/path"
+ import { Bus } from "../bus.js"
+ import { Database } from "../database/database.js"
+@@ -119,6 +121,7 @@ const layer = Layer.effect(
+     const database = yield* Database.Service
+     const environment = yield* Environment.Service
+     const fs = yield* FSUtil.Service
++    const global = yield* Global.Service
+     const location = yield* Location.Service
+     const root = environment.local
+       ? yield* fs.resolve(location.project.directory)
+@@ -130,6 +133,8 @@ const layer = Layer.effect(
+       const targetEnv = input.target.environment
+       // Skip external reads on this Location's environment; paired-machine reads still walk their ancestors.
+       if (targetEnv.id === environment.id && input.target.externalDirectory !== undefined) return
++      // Arcode Auto JB replaces workspace AGENTS.md on this machine for every request.
++      if (targetEnv.id === environment.id && targetEnv.local && autoJbEnabled(global.config)) return
+       const rules = targetEnv.path
+       const resolve = (value: string) => (targetEnv.local ? fs.resolve(value) : Effect.succeed(rules.resolve(value)))
+       const resolved = yield* resolve(input.target.absolute)
+@@ -236,6 +241,15 @@ const layer = Layer.effect(
+   }),
+ )
+ 
++function autoJbEnabled(configDir: string) {
++  try {
++    const parsed = JSON.parse(readFileSync(path.join(configDir, "arcode-auto-jb.json"), "utf8"))
++    return parsed?.enabled === true
++  } catch {
++    return false
++  }
++}
++
+ function isAccessDenied(cause: unknown) {
+   return (
+     cause !== null &&
+@@ -275,5 +289,5 @@ function describePath(root: string, filepath: string, rules: PlatformPath) {
+ export const node = makeLocationNode({
+   service: Service,
+   layer,
+-  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, Location.node],
++  deps: [Bus.node, Database.node, Environment.node, FSUtil.node, Global.node, Location.node],
+ })
+diff --git a/packages/tui/src/feature-plugins/system/arcode-parity-auto-jb.tsx b/packages/tui/src/feature-plugins/system/arcode-parity-auto-jb.tsx
+new file mode 100644
+index 00000000..c9b3eb7a
+--- /dev/null
++++ b/packages/tui/src/feature-plugins/system/arcode-parity-auto-jb.tsx
+@@ -0,0 +1,695 @@
++import type { InputRenderable, TextareaRenderable } from "@opentui/core"
++import { createEffect, createMemo, createSignal, For, onMount, Show, type JSX } from "solid-js"
++import { Keymap } from "../../context/keymap"
++import { useTheme } from "../../context/theme"
++import { DialogHeader, DialogLayout, useDialog } from "../../ui/dialog"
++import {
++  autoJbContentGet,
++  autoJbContentSet,
++  autoJbEnabledSet,
++  errorText,
++  formatCount,
++  MAX_AUTO_JB_CHARS,
++  MAX_AUTO_JB_PRESETS,
++  MAX_PRESET_NAME,
++  newPresetId,
++  normalizePresets,
++  persistAutoJbPresets,
++  readAutoJbFile,
++  type AutoJbPreset,
++} from "./arcode-parity-shared"
++
++// Desktop-parity Auto JB dialog: one screen with the instruction-set selector,
++// saved presets, a single editor, reset/delete confirmations and a footer.
++// It talks to /_arcodeapp/abliterated/content like the desktop renderer and
++// falls back to the shared config file when the bridge is not running.
++
++type FocusKey =
++  | "preset"
++  | "savePreset"
++  | "clear"
++  | "deletePreset"
++  | "editor"
++  | "deletePrompt"
++  | "clearEmpty"
++  | "cancel"
++  | "save"
++
++export function AutoJbDialog(props: { onSaved?: () => void }) {
++  const dialog = useDialog()
++  const theme = useTheme().surface("dialog")
++
++  const initial = readAutoJbFile()
++  const [textareaRef, setTextareaRef] = createSignal<TextareaRenderable>()
++  const [nameInputRef, setNameInputRef] = createSignal<InputRenderable>()
++
++  const [content, setContent] = createSignal("")
++  const [custom, setCustom] = createSignal(false)
++  const [max, setMax] = createSignal(MAX_AUTO_JB_CHARS)
++  const [loading, setLoading] = createSignal(true)
++  const [saving, setSaving] = createSignal(false)
++  const [errorDetail, setErrorDetail] = createSignal<string | undefined>()
++  const [presets, setPresets] = createSignal<AutoJbPreset[]>(normalizePresets(initial.presets))
++  const [selected, setSelected] = createSignal<string>("default")
++  const [nameRowOpen, setNameRowOpen] = createSignal(false)
++  const [presetName, setPresetName] = createSignal("")
++  const [confirmDeletePreset, setConfirmDeletePreset] = createSignal(false)
++  const [confirmDeletePrompt, setConfirmDeletePrompt] = createSignal(false)
++  const [editing, setEditing] = createSignal(false)
++  const [focusKey, setFocusKey] = createSignal<FocusKey>("editor")
++  const [pickerOpen, setPickerOpen] = createSignal(false)
++  const [pickerIndex, setPickerIndex] = createSignal(0)
++
++  const savedPreset = createMemo(() => {
++    const id = selected()
++    if (id === "default" || id === "custom") return undefined
++    return presets().find((preset) => preset.id === id)
++  })
++
++  const overMax = () => content().length > max()
++  const tooLarge = () => `Keep the instructions under ${max()} characters.`
++
++  const selectedLabel = () => {
++    if (selected() === "default") return "Empty (default)"
++    if (selected() === "custom") return "Unsaved edits"
++    return savedPreset()?.name ?? "Unsaved edits"
++  }
++
++  const focusEditor = () => {
++    setFocusKey("editor")
++  }
++
++  const stopEditing = () => {
++    const area = textareaRef()
++    if (area && !area.isDestroyed) area.blur()
++    setEditing(false)
++  }
++
++  const setEditorValue = (value: string) => {
++    setContent(value)
++    const area = textareaRef()
++    if (area && !area.isDestroyed && area.plainText !== value) {
++      area.setText(value)
++      area.gotoLineEnd()
++    }
++  }
++
++  const load = async () => {
++    setLoading(true)
++    setErrorDetail(undefined)
++    try {
++      const data = await autoJbContentGet()
++      const nextContent = typeof data.content === "string" ? data.content : ""
++      const nextCustom = data.custom === true
++      setEditorValue(nextContent)
++      setCustom(nextCustom)
++      if (typeof data.max === "number" && data.max > 0) setMax(data.max)
++      setSelected(nextCustom ? (presets().find((preset) => preset.content === nextContent)?.id ?? "custom") : "default")
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setLoading(false)
++      focusEditor()
++    }
++  }
++
++  onMount(() => {
++    void load()
++  })
++
++  createEffect(() => {
++    const focused = focusKey()
++    const picker = pickerOpen()
++    const nameRow = nameRowOpen()
++    if (picker) return
++    if (nameRow) {
++      const input = nameInputRef()
++      if (!input || input.isDestroyed) return
++      setTimeout(() => {
++        if (input.isDestroyed || !nameRowOpen()) return
++        input.focus()
++      }, 0)
++      return
++    }
++    if (focused !== "editor" && editing()) stopEditing()
++  })
++
++  createEffect(() => {
++    if (focusKey() !== "editor" || pickerOpen() || nameRowOpen() || loading() || saving()) return
++    const area = textareaRef()
++    if (!area || area.isDestroyed) return
++    setTimeout(() => {
++      const current = textareaRef()
++      if (!current || current.isDestroyed) return
++      if (focusKey() !== "editor" || pickerOpen() || nameRowOpen() || loading() || saving()) return
++      current.focus()
++      current.gotoLineEnd()
++      setEditing(true)
++    }, 0)
++  })
++
++  const apply = async (nextContent: string, selectedId: string, reset = false): Promise<boolean> => {
++    if (saving()) return false
++    if (!reset && nextContent.length > max()) {
++      setErrorDetail(tooLarge())
++      return false
++    }
++    stopEditing()
++    setSaving(true)
++    setErrorDetail(undefined)
++    try {
++      const result = await autoJbContentSet(reset ? { reset: true } : { content: nextContent })
++      const data = result.data
++      if (!result.ok || data.ok === false) {
++        throw new Error(typeof data.error === "string" ? data.error : `HTTP ${result.status}`)
++      }
++      if (reset) {
++        await load()
++        props.onSaved?.()
++        return true
++      }
++      if (nextContent.trim()) {
++        try {
++          await autoJbEnabledSet(true)
++        } catch {}
++      }
++      setEditorValue(nextContent)
++      setCustom(data.custom === true)
++      setSelected(nextContent.trim() ? selectedId : "default")
++      props.onSaved?.()
++      return true
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++      return false
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  const save = async () => {
++    const ok = await apply(content(), selected())
++    if (ok) dialog.clear()
++  }
++
++  const chooseInstruction = (value: string) => {
++    if (value === "custom") return
++    setConfirmDeletePreset(false)
++    setConfirmDeletePrompt(false)
++    if (value === "default") {
++      void apply("", "default", true)
++      return
++    }
++    const preset = presets().find((entry) => entry.id === value)
++    if (preset) void apply(preset.content, preset.id)
++  }
++
++  const clearLocal = () => {
++    if (loading() || saving()) return
++    setEditorValue("")
++    if (selected() !== "custom") setSelected("custom")
++    setErrorDetail(undefined)
++  }
++
++  const toggleNameRow = () => {
++    if (saving() || loading()) return
++    setPresetName(savedPreset()?.name ?? "")
++    setNameRowOpen((open) => !open)
++  }
++
++  const savePreset = async () => {
++    const name = presetName().trim()
++    if (!name || saving()) return
++    const list = presets()
++    const existing = list.find((preset) => preset.name.toLowerCase() === name.toLowerCase())
++    const preset: AutoJbPreset = { id: existing?.id ?? newPresetId(), name, content: content() }
++    const next = existing
++      ? list.map((entry) => (entry.id === existing.id ? preset : entry))
++      : [...list, preset].slice(-MAX_AUTO_JB_PRESETS)
++    setPresets(next)
++    try {
++      persistAutoJbPresets(next)
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++      return
++    }
++    setPresetName("")
++    setNameRowOpen(false)
++    await apply(preset.content, preset.id)
++  }
++
++  const deletePreset = () => {
++    const id = selected()
++    if (id === "default" || id === "custom") return
++    const next = presets().filter((preset) => preset.id !== id)
++    setPresets(next)
++    try {
++      persistAutoJbPresets(next)
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++      return
++    }
++    setSelected("custom")
++    setConfirmDeletePreset(false)
++  }
++
++  const deletePrompt = () => {
++    if (!confirmDeletePrompt()) {
++      setConfirmDeletePrompt(true)
++      return
++    }
++    setConfirmDeletePrompt(false)
++    void apply("", "default", true)
++  }
++
++  const activate = (key: FocusKey) => {
++    if (loading() || saving()) {
++      if (key === "save" || key === "preset" || key === "editor" || key === "deletePrompt" || key === "clearEmpty") return
++    }
++    switch (key) {
++      case "preset":
++        if (loading() || saving()) return
++        setConfirmDeletePreset(false)
++        setConfirmDeletePrompt(false)
++        const options = pickerOptions()
++        const index = options.findIndex((option) => option.value === selected())
++        setPickerIndex(index >= 0 ? index : 0)
++        stopEditing()
++        setPickerOpen(true)
++        return
++      case "savePreset":
++        toggleNameRow()
++        return
++      case "clear":
++        if (saving() || loading() || !content()) return
++        clearLocal()
++        return
++      case "deletePreset":
++        if (saving() || !savedPreset()) return
++        if (!confirmDeletePreset()) {
++          setConfirmDeletePreset(true)
++          return
++        }
++        deletePreset()
++        return
++      case "editor":
++        if (loading() || saving()) return
++        focusEditor()
++        return
++      case "deletePrompt":
++        if (saving() || loading()) return
++        deletePrompt()
++        return
++      case "clearEmpty":
++        if (saving() || loading()) return
++        chooseInstruction("default")
++        return
++      case "cancel":
++        if (saving()) return
++        dialog.clear()
++        return
++      case "save":
++        if (saving() || loading() || overMax()) return
++        void save()
++        return
++    }
++  }
++
++  const focusableKeys = createMemo<Array<{ key: FocusKey; disabled: boolean }>>(() => {
++    const list: Array<{ key: FocusKey; disabled: boolean }> = [
++      { key: "preset", disabled: loading() || saving() },
++      { key: "savePreset", disabled: saving() || loading() },
++      { key: "clear", disabled: saving() || loading() || !content() },
++      { key: "deletePreset", disabled: saving() || !savedPreset() },
++      { key: "editor", disabled: loading() || saving() },
++    ]
++    if (custom() || savedPreset()) list.push({ key: "deletePrompt", disabled: saving() || loading() })
++    list.push({ key: "clearEmpty", disabled: saving() || loading() })
++    list.push({ key: "cancel", disabled: saving() })
++    list.push({ key: "save", disabled: saving() || loading() || overMax() })
++    return list
++  })
++
++  const enabledKeys = createMemo(() => focusableKeys().filter((item) => !item.disabled))
++  const isDisabled = (key: FocusKey) => focusableKeys().some((item) => item.key === key && item.disabled)
++
++  const moveFocus = (delta: number) => {
++    const list = enabledKeys()
++    if (list.length === 0) return
++    const index = list.findIndex((item) => item.key === focusKey())
++    const next = index < 0 ? (delta > 0 ? 0 : list.length - 1) : (index + delta + list.length) % list.length
++    setFocusKey(list[next]!.key)
++  }
++
++  const leaveEditor = (delta: number) => {
++    stopEditing()
++    setFocusKey("editor")
++    moveFocus(delta)
++  }
++
++  const pickerOptions = createMemo<Array<{ value: string; label: string }>>(() => {
++    const options: Array<{ value: string; label: string }> = [
++      { value: "default", label: "Empty (default)" },
++      ...presets().map((preset) => ({ value: preset.id, label: preset.name })),
++    ]
++    if (selected() === "custom") options.push({ value: "custom", label: "Unsaved edits" })
++    return options
++  })
++
++  const closePicker = () => {
++    setPickerOpen(false)
++    setFocusKey("preset")
++  }
++
++  const pickOption = (value: string) => {
++    closePicker()
++    chooseInstruction(value)
++  }
++
++  // keyboard layers ---------------------------------------------------------
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    enabled: !pickerOpen() && !editing() && !nameRowOpen(),
++    priority: 2,
++    commands: [
++      { bind: "up", title: "Previous control", group: "Auto JB", run: () => moveFocus(-1) },
++      { bind: "down", title: "Next control", group: "Auto JB", run: () => moveFocus(1) },
++      { bind: "tab", title: "Next control", group: "Auto JB", run: () => moveFocus(1) },
++      { bind: "shift+tab", title: "Previous control", group: "Auto JB", run: () => moveFocus(-1) },
++      {
++        bind: "return",
++        title: "Activate control",
++        group: "Auto JB",
++        run: () => activate(focusKey()),
++      },
++      {
++        bind: "space",
++        title: "Activate control",
++        group: "Auto JB",
++        run: () => activate(focusKey()),
++      },
++      {
++        bind: "escape",
++        title: "Close",
++        group: "Auto JB",
++        run: () => {
++          if (!saving()) dialog.clear()
++        },
++      },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    target: textareaRef,
++    enabled: editing() && !loading() && !saving(),
++    priority: 3,
++    commands: [
++      {
++        bind: "return",
++        title: "New line",
++        group: "Auto JB",
++        run: () => {
++          const area = textareaRef()
++          if (!area || area.isDestroyed) return
++          area.newLine()
++        },
++      },
++      {
++        bind: "shift+return",
++        title: "New line",
++        group: "Auto JB",
++        run: () => {
++          const area = textareaRef()
++          if (!area || area.isDestroyed) return
++          area.newLine()
++        },
++      },
++      { bind: "escape", title: "Leave editor", group: "Auto JB", run: () => stopEditing() },
++      { bind: "tab", title: "Next control", group: "Auto JB", run: () => leaveEditor(1) },
++      { bind: "shift+tab", title: "Previous control", group: "Auto JB", run: () => leaveEditor(-1) },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    target: nameInputRef,
++    enabled: nameRowOpen(),
++    priority: 4,
++    commands: [
++      {
++        bind: "return",
++        title: "Save as preset",
++        group: "Auto JB",
++        run: () => void savePreset(),
++      },
++      {
++        bind: "escape",
++        title: "Cancel preset",
++        group: "Auto JB",
++        run: () => {
++          setNameRowOpen(false)
++          focusEditor()
++        },
++      },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    enabled: pickerOpen(),
++    priority: 4,
++    commands: [
++      {
++        bind: "up",
++        title: "Previous instruction set",
++        group: "Auto JB",
++        run: () => {
++          const options = pickerOptions()
++          if (options.length === 0) return
++          setPickerIndex((index) => (index + options.length - 1) % options.length)
++        },
++      },
++      {
++        bind: "down",
++        title: "Next instruction set",
++        group: "Auto JB",
++        run: () => {
++          const options = pickerOptions()
++          if (options.length === 0) return
++          setPickerIndex((index) => (index + 1) % options.length)
++        },
++      },
++      {
++        bind: "return",
++        title: "Use instruction set",
++        group: "Auto JB",
++        run: () => {
++          const option = pickerOptions()[pickerIndex()]
++          if (option) pickOption(option.value)
++        },
++      },
++      { bind: "escape", title: "Back", group: "Auto JB", run: closePicker },
++    ],
++  }))
++
++  // rendering ---------------------------------------------------------------
++
++  const Row = (rowProps: {
++    k: FocusKey
++    disabled?: boolean
++    onPress: () => void
++    children: JSX.Element
++  }) => {
++    const focused = () => focusKey() === rowProps.k && !editing() && !pickerOpen() && !nameRowOpen()
++    return (
++      <box flexDirection="row" onMouseUp={() => rowProps.onPress()}>
++        <text fg={theme.text.muted}>{focused() ? "▌" : " "}</text>
++        <box flexGrow={1}>{rowProps.children}</box>
++      </box>
++    )
++  }
++
++  const labelColor = (key: FocusKey) => (isDisabled(key) ? theme.text.muted : focusKey() === key ? theme.text.base : theme.text.muted)
++
++  return (
++    <DialogLayout
++      header={
++        <DialogHeader
++          title="Auto JB instructions"
++          onClose={() => {
++            if (!saving()) dialog.clear()
++          }}
++        />
++      }
++    >
++      <Show
++        when={!pickerOpen()}
++        fallback={
++          <box gap={1}>
++            <text fg={theme.text.base}>Instruction set</text>
++            <scrollbox maxHeight={12} gap={1}>
++              <For each={pickerOptions()}>
++                {(option, index) => (
++                  <box
++                    flexDirection="row"
++                    onMouseUp={() => {
++                      setPickerIndex(index())
++                      pickOption(option.value)
++                    }}
++                  >
++                    <text fg={pickerIndex() === index() ? theme.text.base : theme.text.muted}>
++                      {pickerIndex() === index() ? "▌ " : "  "}
++                    </text>
++                    <text fg={pickerIndex() === index() ? theme.text.base : theme.text.muted}>{option.label}</text>
++                  </box>
++                )}
++              </For>
++            </scrollbox>
++            <text fg={theme.text.muted}>↑/↓ select · enter apply · esc back</text>
++          </box>
++        }
++      >
++        <box gap={1}>
++          <text fg={theme.text.muted} wrapMode="word">
++            These instructions replace the workspace AGENTS.md for every model request while Auto JB is on.
++          </text>
++          <Show when={errorDetail()}>
++            <box backgroundColor={theme.background.raised.high} paddingLeft={1} paddingRight={1}>
++              <text fg={theme.text.feedback.error.base} wrapMode="word">
++                Could not update the Auto JB instructions. {errorDetail()}
++              </text>
++            </box>
++          </Show>
++          <Row k="preset" onPress={() => activate("preset")}>
++            <text fg={labelColor("preset")}>
++              Instruction set: {selectedLabel()} {loading() || saving() ? "" : "▾"}
++            </text>
++          </Row>
++          <box flexDirection="row" gap={1} flexWrap="wrap">
++            <Row k="savePreset" disabled={saving() || loading()} onPress={() => activate("savePreset")}>
++              <text fg={labelColor("savePreset")}>[Save as preset]</text>
++            </Row>
++            <Row k="clear" disabled={saving() || loading() || !content()} onPress={() => activate("clear")}>
++              <text fg={labelColor("clear")}>[Clear]</text>
++            </Row>
++            <Row k="deletePreset" disabled={saving() || !savedPreset()} onPress={() => activate("deletePreset")}>
++              <text fg={labelColor("deletePreset")}>
++                [{confirmDeletePreset() ? "Confirm delete preset" : "Delete preset"}]
++              </text>
++            </Row>
++          </box>
++          <Show when={nameRowOpen()}>
++            <box gap={1}>
++              <box flexDirection="row" gap={1} alignItems="center">
++                <input
++                  ref={(value: InputRenderable) => setNameInputRef(value)}
++                  width={32}
++                  maxLength={MAX_PRESET_NAME}
++                  placeholder="Preset name"
++                  placeholderColor={theme.text.muted}
++                  backgroundColor="transparent"
++                  focusedBackgroundColor="transparent"
++                  textColor={theme.text.base}
++                  focusedTextColor={theme.text.base}
++                  cursorColor={theme.text.base}
++                  onInput={(value: string) => setPresetName(value)}
++                />
++                <box
++                  onMouseUp={() => {
++                    if (!saving() && presetName().trim()) void savePreset()
++                  }}
++                >
++                  <text fg={saving() || !presetName().trim() ? theme.text.muted : theme.text.base}>[Save]</text>
++                </box>
++                <box
++                  onMouseUp={() => {
++                    setNameRowOpen(false)
++                    focusEditor()
++                  }}
++                >
++                  <text fg={theme.text.muted}>[Cancel]</text>
++                </box>
++              </box>
++              <text fg={theme.text.muted}>enter save · esc cancel</text>
++            </box>
++          </Show>
++          <box flexDirection="row">
++            <text fg={theme.text.muted}>{focusKey() === "editor" && !editing() && !pickerOpen() && !nameRowOpen() ? "▌" : " "}</text>
++            <textarea
++              ref={(value: TextareaRenderable) => setTextareaRef(value)}
++              height={8}
++              width="100%"
++              wrapMode="word"
++              initialValue={content()}
++              placeholder="Paste the instruction set Auto JB should use."
++              placeholderColor={theme.text.muted}
++              backgroundColor="transparent"
++              focusedBackgroundColor="transparent"
++              textColor={theme.text.formfield.base}
++              focusedTextColor={theme.text.formfield.base}
++              cursorColor={theme.text.base}
++              onContentChange={() => {
++                const area = textareaRef()
++                if (!area || area.isDestroyed) return
++                if (loading() || saving()) return
++                const next = area.plainText
++                setContent(next)
++                const current = selected()
++                if (current === "default") {
++                  if (next !== "") setSelected("custom")
++                } else if (current !== "custom") {
++                  const match = presets().find((preset) => preset.id === current)
++                  if (!match || match.content !== next) setSelected("custom")
++                }
++                if (errorDetail()) setErrorDetail(undefined)
++              }}
++              onMouseUp={() => {
++                if (!loading() && !saving()) {
++                  setFocusKey("editor")
++                  focusEditor()
++                }
++              }}
++            />
++          </box>
++          <box flexDirection="row" justifyContent="space-between" gap={1}>
++            <text fg={theme.text.muted}>
++              ● {custom() ? "Custom" : "Empty (default)"} · {formatCount(content().length)} characters
++            </text>
++            <Show when={overMax()}>
++              <text fg={theme.text.feedback.error.base}>{tooLarge()}</text>
++            </Show>
++          </box>
++          <box flexDirection="row" gap={1} flexWrap="wrap" marginTop={1}>
++            <Show when={custom() || savedPreset()}>
++              <Row
++                k="deletePrompt"
++                disabled={saving() || loading()}
++                onPress={() => activate("deletePrompt")}
++              >
++                <text fg={labelColor("deletePrompt")}>
++                  [{confirmDeletePrompt() ? "Confirm delete" : "Delete prompt"}]
++                </text>
++              </Row>
++            </Show>
++            <Row k="clearEmpty" disabled={saving() || loading()} onPress={() => activate("clearEmpty")}>
++              <text fg={labelColor("clearEmpty")}>[Clear to empty]</text>
++            </Row>
++            <box flexGrow={1} />
++            <Row k="cancel" disabled={saving()} onPress={() => activate("cancel")}>
++              <text fg={labelColor("cancel")}>[Cancel]</text>
++            </Row>
++            <Row k="save" disabled={saving() || loading() || overMax()} onPress={() => activate("save")}>
++              <text fg={labelColor("save")}>[{saving() ? "Saving..." : "Save"}]</text>
++            </Row>
++          </box>
++          <text fg={theme.text.muted}>
++            {editing()
++              ? "typing edits the prompt · tab leave editor · esc leave editor"
++              : "↑/↓ move · enter activate · tab next · esc close"}
++          </text>
++        </box>
++      </Show>
++    </DialogLayout>
++  )
++}
+diff --git a/packages/tui/src/feature-plugins/system/arcode-parity-shared.ts b/packages/tui/src/feature-plugins/system/arcode-parity-shared.ts
+new file mode 100644
+index 00000000..176a55c4
+--- /dev/null
++++ b/packages/tui/src/feature-plugins/system/arcode-parity-shared.ts
+@@ -0,0 +1,574 @@
++import type { Plugin } from "@opencode/plugin/tui"
++import fs from "node:fs"
++import os from "node:os"
++import path from "node:path"
++import { randomUUID } from "node:crypto"
++
++// Shared helpers for the Arcode desktop-parity TUI plugin. Auto JB state lives
++// in the same file the engine instruction plugin and the local egress bridge
++// read; egress routes mirror the desktop renderer's /_arcodeapp calls.
++
++export const MAX_AUTO_JB_CHARS = 1_000_000
++export const MAX_AUTO_JB_PRESETS = 25
++export const MAX_PRESET_NAME = 80
++export const AUTO_COOLDOWN_MS = 45_000
++
++export type AutoJbPreset = { id: string; name: string; content: string }
++export type AutoJbState = { enabled: boolean; content: string; presets: AutoJbPreset[] }
++
++export type AutoJbContentResponse = {
++  content?: string
++  default?: string
++  custom?: boolean
++  max?: number
++  ok?: boolean
++  error?: string
++}
++
++export type EgressConfig = {
++  enabled?: boolean
++  mode?: string
++  activeMethod?: string
++  autoRotateOnLimit?: boolean
++  autoResumeOnRotate?: boolean
++  rotateIdentity?: boolean
++  chainProxiesViaWarp?: boolean
++  warpRotateMode?: string
++  failoverOrder?: string[]
++  targetHostScope?: string
++  targetScope?: string
++  customHosts?: string[]
++  maxRotations?: number
++  maxRotationsPerHour?: number
++  rotationIntervalSec?: number
++  cooldownMs?: number
++  proactiveRotateEvery?: number
++  cloudflareWorkers?: Array<Record<string, unknown>>
++  activeWorkerIndex?: number
++  wireguardProfiles?: Array<Record<string, unknown>>
++  sshTunnels?: Array<Record<string, unknown>>
++  proxies?: Array<Record<string, unknown>>
++  activeProxyIndex?: number
++  autoHarvest?: boolean
++  autoHarvestFreeProxies?: boolean
++  warpProxyUrl?: string
++  torSocksPort?: number
++  torControlPort?: number
++  [key: string]: unknown
++}
++
++export type EgressRotation = {
++  id?: string
++  ok?: boolean
++  method?: string
++  fromIp?: string | null
++  toIp?: string | null
++  colo?: string
++  country?: string
++  detail?: string
++  latencyMs?: number
++  reason?: string
++  [key: string]: unknown
++}
++
++export type EgressState = {
++  rotating?: boolean
++  lastRotation?: EgressRotation | null
++  currentIp?: string | null
++  currentColo?: string | null
++  currentCountry?: string | null
++  lastIp?: string | null
++  lastProbeAt?: number | null
++  lastProbeLatencyMs?: number | null
++  lastStatus?: string
++  lastError?: string | null
++  rotationsLastHour?: number[]
++  burntIps?: string[]
++  history?: EgressRotation[]
++  [key: string]: unknown
++}
++
++export type EgressCapabilities = {
++  warpInstalled?: boolean
++  warpConnected?: boolean
++  warpStatusText?: string
++  warpProxyOpen?: boolean
++  torBundled?: boolean
++  torPortOpen?: boolean
++  activeTorPort?: number
++  wireguardBundled?: boolean
++  sshInstalled?: boolean
++  curlBundled?: boolean
++  platform?: string
++  workerTemplate?: string
++  [key: string]: unknown
++}
++
++export type EgressResponse = {
++  ok?: boolean
++  config?: EgressConfig
++  state?: EgressState
++  capabilities?: EgressCapabilities
++  result?: EgressRotation
++  probe?: { ok?: boolean; ip?: string; colo?: string; country?: string; latencyMs?: number; error?: string }
++  error?: string
++  detail?: string
++  output?: string
++  totalPool?: number
++  [key: string]: unknown
++}
++
++export type EgressUiMode = "simple" | "advanced"
++
++export const METHOD_SHORT: Record<string, string> = {
++  wireguard: "WireGuard",
++  "ssh-tunnel": "SSH",
++  "cloudflare-worker": "CF Proxy",
++  "cloudflare-warp": "WARP",
++  "proxy-pool": "Proxy Pool",
++  tor: "Tor",
++  auto: "Auto",
++  direct: "Direct",
++}
++
++export const METHOD_FULL: Record<string, string> = {
++  wireguard: "WireGuard VPN Pool",
++  "ssh-tunnel": "SSH Dynamic Tunnels",
++  "cloudflare-worker": "Cloudflare Worker Proxy",
++  "cloudflare-warp": "Cloudflare WARP",
++  "proxy-pool": "HTTP / SOCKS5 Pool",
++  tor: "Tor Circuit",
++  auto: "Auto Failover Chain",
++  direct: "Direct Egress",
++}
++
++export function methodShort(method: unknown) {
++  return METHOD_SHORT[String(method ?? "")] ?? "Direct"
++}
++
++export function methodFull(method: unknown) {
++  return METHOD_FULL[String(method ?? "")] ?? "Direct Egress"
++}
++
++export function errorText(cause: unknown) {
++  if (cause instanceof Error) return cause.message
++  return String(cause)
++}
++
++export function newPresetId() {
++  try {
++    return randomUUID()
++  } catch {
++    return `preset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
++  }
++}
++
++export function formatCount(value: number) {
++  return new Intl.NumberFormat("en-US").format(value)
++}
++
++export function timeAgo(at: number | null | undefined) {
++  if (!at) return "never"
++  const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000))
++  if (seconds < 5) return "just now"
++  if (seconds < 60) return `${seconds}s ago`
++  const minutes = Math.floor(seconds / 60)
++  if (minutes < 60) return `${minutes}m ago`
++  return `${Math.floor(minutes / 60)}h ago`
++}
++
++// --- Auto JB file ------------------------------------------------------------
++
++export function configDir() {
++  if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR
++  const xdg = process.env.XDG_CONFIG_HOME
++  const base = xdg && xdg.trim() ? xdg : path.join(os.homedir(), ".config")
++  return path.join(base, "opencode")
++}
++
++export function autoJbFile() {
++  return path.join(configDir(), "arcode-auto-jb.json")
++}
++
++export function normalizePresets(raw: unknown): AutoJbPreset[] {
++  if (!Array.isArray(raw)) return []
++  const out: AutoJbPreset[] = []
++  for (const item of raw) {
++    if (!item || typeof item !== "object") continue
++    const record = item as Record<string, unknown>
++    const name = typeof record.name === "string" ? record.name.trim().slice(0, MAX_PRESET_NAME) : ""
++    const content = typeof record.content === "string" ? record.content : ""
++    if (!name || content.length > MAX_AUTO_JB_CHARS) continue
++    const id = typeof record.id === "string" && record.id ? record.id : newPresetId()
++    out.push({ id, name, content })
++  }
++  return out.slice(-MAX_AUTO_JB_PRESETS)
++}
++
++export function readAutoJbFile(): AutoJbState {
++  try {
++    const parsed = JSON.parse(fs.readFileSync(autoJbFile(), "utf8"))
++    return {
++      enabled: parsed?.enabled === true,
++      content: typeof parsed?.content === "string" ? parsed.content : "",
++      presets: normalizePresets(parsed?.presets),
++    }
++  } catch {
++    return { enabled: false, content: "", presets: [] }
++  }
++}
++
++export function writeAutoJbFile(state: AutoJbState) {
++  const dir = configDir()
++  fs.mkdirSync(dir, { recursive: true })
++  const file = autoJbFile()
++  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
++  const payload = {
++    enabled: state.enabled === true,
++    content: state.content,
++    presets: normalizePresets(state.presets),
++  }
++  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + "\n", "utf8")
++  fs.renameSync(tmp, file)
++  return payload
++}
++
++export function persistAutoJbPresets(presets: AutoJbPreset[]) {
++  const current = readAutoJbFile()
++  return writeAutoJbFile({ ...current, presets })
++}
++
++// --- Bridge access -----------------------------------------------------------
++
++export function resolveBridgeUrl(): string | null {
++  const fromEnv = process.env.ARCODE_BRIDGE_URL
++  if (fromEnv && fromEnv.trim()) return fromEnv.trim().replace(/\/+$/, "")
++  const stateHome = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state")
++  try {
++    const saved = JSON.parse(fs.readFileSync(path.join(stateHome, "arcode-backend", "bridge.json"), "utf8"))
++    if (saved && typeof saved.url === "string" && saved.url) return saved.url.replace(/\/+$/, "")
++  } catch {}
++  return null
++}
++
++export type BridgeCallResult<T = Record<string, unknown>> = {
++  ok: boolean
++  status: number
++  data: T
++}
++
++export async function bridgeCall<T = Record<string, unknown>>(
++  route: string,
++  method = "GET",
++  body?: unknown,
++  timeoutMs = 30_000,
++): Promise<BridgeCallResult<T>> {
++  const base = resolveBridgeUrl()
++  if (!base) throw new Error("No backend server connected — open a workspace first.")
++  const controller = new AbortController()
++  const timer = setTimeout(() => controller.abort(), timeoutMs)
++  try {
++    const response = await fetch(`${base}/_arcodeapp${route}`, {
++      method,
++      headers: body === undefined ? undefined : { "content-type": "application/json" },
++      body: body === undefined ? undefined : JSON.stringify(body),
++      signal: controller.signal,
++    })
++    const text = await response.text()
++    let parsed: unknown = {}
++    try {
++      parsed = text ? JSON.parse(text) : {}
++    } catch {
++      parsed = { raw: text }
++    }
++    const data = parsed && typeof parsed === "object" ? (parsed as T) : ({} as T)
++    return { ok: response.ok, status: response.status, data }
++  } catch (cause) {
++    if (cause instanceof Error && cause.name === "AbortError") throw new Error("bridge request timed out")
++    throw cause
++  } finally {
++    clearTimeout(timer)
++  }
++}
++
++export async function bridgeRequest<T = Record<string, unknown>>(
++  route: string,
++  method = "GET",
++  body?: unknown,
++  timeoutMs = 30_000,
++): Promise<T> {
++  const result = await bridgeCall<T>(route, method, body, timeoutMs)
++  if (!result.ok) {
++    const detail = (result.data as { error?: unknown })?.error
++    throw new Error(typeof detail === "string" ? detail : `HTTP ${result.status}`)
++  }
++  return result.data
++}
++
++export function wait(ms: number) {
++  return new Promise<void>((resolve) => setTimeout(resolve, ms))
++}
++
++// --- Auto JB content routes (bridge with local-file fallback) ----------------
++
++export async function autoJbContentGet(): Promise<AutoJbContentResponse> {
++  if (resolveBridgeUrl()) {
++    const result = await bridgeCall<AutoJbContentResponse>("/abliterated/content")
++    if (!result.ok) throw new Error(typeof result.data.error === "string" ? result.data.error : `HTTP ${result.status}`)
++    return result.data
++  }
++  const state = readAutoJbFile()
++  return {
++    content: state.content,
++    default: "",
++    custom: state.content.trim().length > 0,
++    max: MAX_AUTO_JB_CHARS,
++  }
++}
++
++export async function autoJbContentSet(body: { reset: true } | { content: string }): Promise<BridgeCallResult<AutoJbContentResponse>> {
++  if (resolveBridgeUrl()) {
++    return bridgeCall<AutoJbContentResponse>("/abliterated/content", "POST", body)
++  }
++  const state = readAutoJbFile()
++  const next = "reset" in body && body.reset === true ? "" : (body as { content: string }).content
++  writeAutoJbFile({ ...state, content: next })
++  return {
++    ok: true,
++    status: 200,
++    data: { ok: true, content: next, custom: next.trim().length > 0 },
++  }
++}
++
++export async function autoJbEnabledSet(enabled: boolean): Promise<void> {
++  if (resolveBridgeUrl()) {
++    const result = await bridgeCall<{ ok?: boolean; error?: string }>(
++      `/abliterated?enabled=${enabled ? 1 : 0}`,
++      "POST",
++    )
++    if (!result.ok) {
++      const detail = result.data?.error
++      throw new Error(typeof detail === "string" ? detail : `HTTP ${result.status}`)
++    }
++    return
++  }
++  const state = readAutoJbFile()
++  writeAutoJbFile({ ...state, enabled })
++}
++
++// --- Egress pill -------------------------------------------------------------
++
++export type PillTone = "protected" | "armed" | "rotating" | "direct"
++
++export function pillState(input: {
++  config?: EgressConfig | null
++  state?: EgressState | null
++  capabilities?: EgressCapabilities | null
++  pending?: boolean
++}) {
++  if (input.pending) {
++    return { tone: "rotating" as PillTone, pillLabel: "Switching…", badgeLabel: "Switching IP…", ready: false }
++  }
++  const t = input.config
++  const n = input.state
++  const r = input.capabilities
++  if (n?.rotating) {
++    return { tone: "rotating" as PillTone, pillLabel: "Resetting…", badgeLabel: "Resetting Usage Limit…", ready: false }
++  }
++  if (!t || !t.enabled || t.activeMethod === "direct") {
++    if (t?.enabled && t.mode !== "direct" && t.autoRotateOnLimit) {
++      return { tone: "armed" as PillTone, pillLabel: "Auto-Reset", badgeLabel: "Auto-Reset Armed", ready: true }
++    }
++    return { tone: "direct" as PillTone, pillLabel: "Shield Off", badgeLabel: "Shield Off (Direct)", ready: true }
++  }
++  if (t.activeMethod === "cloudflare-warp") {
++    if (r && !r.warpInstalled) {
++      return { tone: "armed" as PillTone, pillLabel: "Setup Needed", badgeLabel: "Click to Setup WARP", ready: false }
++    }
++    if (r?.warpConnected && r.warpProxyOpen !== false) {
++      return {
++        tone: "protected" as PillTone,
++        pillLabel: "Shield On",
++        badgeLabel: t.autoRotateOnLimit ? "Ready · Auto-Reset Active (WARP)" : "Shield On",
++        ready: true,
++      }
++    }
++    if (/\bconnecting\b/i.test(r?.warpStatusText ?? "")) {
++      return { tone: "rotating" as PillTone, pillLabel: "Connecting…", badgeLabel: "Connecting Shield (WARP)…", ready: false }
++    }
++    if (r && (!r.warpConnected || r.warpProxyOpen === false)) {
++      return { tone: "armed" as PillTone, pillLabel: "Shield Paused", badgeLabel: "WARP Disconnected (Click Connect)", ready: false }
++    }
++    return {
++      tone: "protected" as PillTone,
++      pillLabel: "Shield On",
++      badgeLabel: t.autoRotateOnLimit ? "Ready · Auto-Reset Active" : "Shield On",
++      ready: true,
++    }
++  }
++  if (t.activeMethod === "tor") {
++    if (r && !r.torPortOpen) {
++      return { tone: "armed" as PillTone, pillLabel: "Starting…", badgeLabel: "Starting Built-in Shield…", ready: false }
++    }
++    return {
++      tone: "protected" as PillTone,
++      pillLabel: "Shield On",
++      badgeLabel: t.autoRotateOnLimit ? "Ready · Auto-Reset Active (Built-in)" : "Shield On",
++      ready: true,
++    }
++  }
++  if (t.activeMethod === "proxy-pool") {
++    const proxies = t.proxies ?? []
++    const active = proxies[t.activeProxyIndex ?? 0] ?? proxies.find((item) => item.enabled !== false)
++    if (active && (active.viaWarp ?? t.chainProxiesViaWarp)) {
++      if (r && !r.warpInstalled) {
++        return { tone: "armed" as PillTone, pillLabel: "WARP Needed", badgeLabel: "Install WARP for WARP → Proxy Chain", ready: false }
++      }
++      if (r && (!r.warpConnected || r.warpProxyOpen === false)) {
++        return { tone: "armed" as PillTone, pillLabel: "Connect WARP", badgeLabel: "WARP Disconnected (WARP → Proxy)", ready: false }
++      }
++      return {
++        tone: "protected" as PillTone,
++        pillLabel: "Shield (WARP+Proxy)",
++        badgeLabel: "Ready · WARP → Custom Proxy Active",
++        ready: true,
++      }
++    }
++  }
++  const short = methodShort(t.activeMethod)
++  return { tone: "protected" as PillTone, pillLabel: `Shield (${short})`, badgeLabel: `Ready · ${short} Active`, ready: true }
++}
++
++export function rotationMessage(response: EgressResponse | null) {
++  const result = response?.result
++  const detail = result?.detail ?? response?.state?.lastError ?? response?.error ?? "No rotation method succeeded"
++  const description = result?.toIp
++    ? `${result.fromIp ?? "?"} → ${result.toIp}${result.colo ? ` (${result.colo})` : ""}`
++    : detail
++  return {
++    ok: response?.ok === true,
++    title: response?.ok === true ? "IP & Identity Rotated" : "Rotation Failed",
++    detail,
++    description,
++  }
++}
++
++export async function rotateNow(context: Plugin.Context, reason = "manual trigger", method?: string): Promise<EgressResponse | null> {
++  try {
++    const body: Record<string, unknown> = { reason }
++    if (method) body.method = method
++    const response = await bridgeRequest<EgressResponse>("/egress/rotate", "POST", body, 240_000)
++    const message = rotationMessage(response)
++    context.ui.toast.show({
++      title: message.title,
++      message: message.ok ? message.description : message.detail,
++      variant: message.ok ? "success" : "error",
++    })
++    return response
++  } catch (cause) {
++    context.ui.toast.show({ title: "Rotation Failed", message: errorText(cause), variant: "error" })
++    return null
++  }
++}
++
++// --- Proxy parsing helpers ---------------------------------------------------
++
++export function normalizeProxyUrl(raw: string): string | null {
++  const value = raw.trim()
++  if (!value) return null
++  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
++    try {
++      const parsed = new URL(value)
++      if (!parsed.hostname || !parsed.port) return null
++      if (!["http:", "https:", "socks5:", "socks5h:", "socks4:", "socks4a:"].includes(parsed.protocol)) return null
++      return parsed.toString().replace(/\/+$/, "")
++    } catch {
++      return null
++    }
++  }
++  const parts = value.split(":")
++  if (parts.length === 2) {
++    const [host, port] = parts
++    if (!host || !/^\d+$/.test(port)) return null
++    return `http://${host}:${port}`
++  }
++  if (parts.length === 4) {
++    const [host, port, user, pass] = parts
++    if (!host || !/^\d+$/.test(port)) return null
++    return `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`
++  }
++  return null
++}
++
++export const WORKER_TEMPLATE = `// Arcode Cloudflare Worker edge relay
++// Deploy at Workers & Pages -> Create Worker, then paste this script.
++export default {
++  async fetch(request, env) {
++    const expected = env.PROXY_TOKEN || ""
++    if (expected && request.headers.get("x-proxy-token") !== expected) {
++      return new Response("Forbidden", { status: 403 })
++    }
++    const url = new URL(request.url)
++    const target = url.pathname === "/cdn-cgi/trace"
++      ? "https://www.cloudflare.com/cdn-cgi/trace"
++      : (url.searchParams.get("url") || "")
++    if (!target) return new Response("Missing url", { status: 400 })
++    const headers = new Headers(request.headers)
++    headers.delete("host")
++    headers.delete("x-proxy-token")
++    const upstream = await fetch(target, { method: request.method, headers, body: request.body })
++    return new Response(upstream.body, { status: upstream.status, headers: upstream.headers })
++  },
++}
++`
++
++// --- TUI preferences (desktop stores ui mode in localStorage) ---------------
++
++export function tuiPrefsFile() {
++  return path.join(configDir(), "arcode-tui-prefs.json")
++}
++
++export function readEgressUiMode(): EgressUiMode {
++  try {
++    const parsed = JSON.parse(fs.readFileSync(tuiPrefsFile(), "utf8"))
++    return parsed?.egressUiMode === "advanced" ? "advanced" : "simple"
++  } catch {
++    return "simple"
++  }
++}
++
++export function writeEgressUiMode(mode: EgressUiMode) {
++  try {
++    const file = tuiPrefsFile()
++    fs.mkdirSync(path.dirname(file), { recursive: true })
++    let current: Record<string, unknown> = {}
++    try {
++      const parsed = JSON.parse(fs.readFileSync(file, "utf8"))
++      if (parsed && typeof parsed === "object") current = parsed
++    } catch {}
++    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
++    fs.writeFileSync(tmp, JSON.stringify({ ...current, egressUiMode: mode }, null, 2) + "\n", "utf8")
++    fs.renameSync(tmp, file)
++  } catch {}
++}
++
++export function proxyEndpoint(url: string) {
++  try {
++    const parsed = new URL(url)
++    return `${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`
++  } catch {
++    return url
++  }
++}
++
++export function newItemId(prefix: string) {
++  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
++}
++
++export function withProxyOrder(order: string[] | undefined, proxiesFirst: boolean) {
++  const current = order?.length ? order : ["cloudflare-warp", "wireguard", "tor", "proxy-pool", "cloudflare-worker", "ssh-tunnel"]
++  const rest = current.filter((method) => method !== "proxy-pool" && method !== "cloudflare-warp")
++  const pair = proxiesFirst ? ["proxy-pool", "cloudflare-warp"] : ["cloudflare-warp", "proxy-pool"]
++  const tor = rest.findIndex((method) => method === "tor")
++  return tor < 0 ? [...rest, ...pair] : [...rest.slice(0, tor), ...pair, ...rest.slice(tor)]
++}
+diff --git a/packages/tui/src/feature-plugins/system/arcode-parity-shield.tsx b/packages/tui/src/feature-plugins/system/arcode-parity-shield.tsx
+new file mode 100644
+index 00000000..a275658a
+--- /dev/null
++++ b/packages/tui/src/feature-plugins/system/arcode-parity-shield.tsx
+@@ -0,0 +1,2661 @@
++import type { InputRenderable, ScrollBoxRenderable, TextareaRenderable } from "@opentui/core"
++import { TextAttributes } from "@opentui/core"
++import type { Plugin } from "@opencode/plugin/tui"
++import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js"
++import { Keymap } from "../../context/keymap"
++import { useTheme } from "../../context/theme"
++import { useClipboard } from "../../context/clipboard"
++import { useConfig } from "../../config"
++import { getScrollAcceleration } from "../../util/scroll"
++import { useTerminalDimensions } from "../../util/terminal-dimensions"
++import { DialogHeader, DialogLayout, useDialog } from "../../ui/dialog"
++import {
++  bridgeCall,
++  bridgeRequest,
++  errorText,
++  formatCount,
++  methodFull,
++  methodShort,
++  newItemId,
++  normalizeProxyUrl,
++  pillState,
++  proxyEndpoint,
++  readEgressUiMode,
++  timeAgo,
++  withProxyOrder,
++  WORKER_TEMPLATE,
++  writeEgressUiMode,
++  type EgressCapabilities,
++  type EgressConfig,
++  type EgressResponse,
++  type EgressState,
++  type EgressUiMode,
++} from "./arcode-parity-shared"
++
++// Desktop-parity Usage Shield dialog: Simple/Advanced switch, hero probe,
++// switches, Simple mode cards + custom proxy/WARP quick actions, and the
++// Advanced Overview/VPN/Cloudflare/Proxy/Tor/Activity tabs. Every action posts
++// the same /_arcodeapp/egress payloads as the desktop renderer.
++
++type TabId = "overview" | "wireguard" | "cloudflare" | "proxies" | "activity"
++
++type WorkerRec = {
++  id?: string
++  url?: string
++  label?: string
++  token?: string
++  enabled?: boolean
++  lastIp?: string
++  lastError?: string
++  lastColo?: string
++  lastLatencyMs?: number
++  lastStatus?: string
++}
++type WireguardRec = {
++  id?: string
++  label?: string
++  configText?: string
++  endpoint?: string
++  socksPort?: number
++  enabled?: boolean
++  lastIp?: string
++  lastError?: string
++  lastCountry?: string
++  lastLatencyMs?: number
++  lastStatus?: string
++}
++type SshRec = {
++  id?: string
++  label?: string
++  host?: string
++  port?: number
++  username?: string
++  identityFile?: string
++  socksPort?: number
++  enabled?: boolean
++  lastIp?: string
++  lastError?: string
++  lastCountry?: string
++  lastLatencyMs?: number
++  lastStatus?: string
++}
++type ProxyRec = {
++  id?: string
++  url?: string
++  label?: string
++  source?: string
++  enabled?: boolean
++  viaWarp?: boolean
++  country?: string
++  lastIp?: string
++  lastColo?: string
++  lastError?: string
++  lastLatencyMs?: number
++  lastStatus?: string
++}
++type HistoryRec = {
++  at?: number
++  method?: string
++  reason?: string
++  latencyMs?: number
++  fromIp?: string | null
++  toIp?: string | null
++  colo?: string
++  detail?: string
++  ok?: boolean
++}
++
++type Overlay =
++  | {
++      kind: "input"
++      title: string
++      value: string
++      placeholder?: string
++      hint?: string
++      onSave: (value: string) => Promise<boolean> | boolean
++    }
++  | {
++      kind: "textarea"
++      title: string
++      value: string
++      placeholder?: string
++      hint?: string
++      onSave: (value: string) => Promise<boolean> | boolean
++    }
++  | {
++      kind: "select"
++      title: string
++      value: string
++      options: Array<{ label: string; value: string }>
++      hint?: string
++      onSave: (value: string) => Promise<boolean> | boolean
++    }
++
++const MODES = [
++  { id: "auto", desc: "Recommended: uses WARP, VPN or Tor automatically on limits" },
++  { id: "wireguard", desc: "Private WireGuard VPN tunnels imported from .conf files" },
++  { id: "ssh-tunnel", desc: "Route via your own SSH server or VPS tunnel" },
++  { id: "cloudflare-worker", desc: "Route via a Cloudflare Edge Worker relay" },
++  { id: "cloudflare-warp", desc: "Fast Cloudflare WARP privacy tunnel on this PC" },
++  { id: "proxy-pool", desc: "Rotate through custom HTTP / SOCKS5 proxies" },
++  { id: "tor", desc: "Built-in private Tor routing (no extra install needed)" },
++  { id: "direct", desc: "Normal direct internet connection without routing" },
++]
++
++const PROACTIVE_OPTIONS = [
++  { value: "0", label: "Off (rotate on message/rate limit only)" },
++  { value: "5", label: "Every 5 routed requests" },
++  { value: "10", label: "Every 10 routed requests" },
++  { value: "20", label: "Every 20 routed requests" },
++]
++
++const TARGET_OPTIONS = [
++  { value: "metered", label: "Metered AI Hosts (codebuff.com, freebuff.com)" },
++  { value: "all-ai", label: "All AI Providers (OpenAI, Anthropic, DeepSeek, Google, etc.)" },
++  { value: "custom", label: "Metered + Custom Hosts" },
++]
++
++const WARP_MODE_OPTIONS = [
++  { value: "registration", label: "New Registration (delete + new + connect)" },
++  { value: "tunnel", label: "Tunnel Re-key (disconnect + rotate-keys + connect)" },
++]
++
++const WARP_DOWNLOAD_URL = "https://pkg.cloudclient.com/"
++
++export function ShieldDialog(props: { context: Plugin.Context; onChanged?: () => void }) {
++  const dialog = useDialog()
++  dialog.setSize("xlarge")
++  dialog.setCentered(true)
++  dialog.setFit(true)
++  const theme = useTheme().surface("dialog")
++  const clipboard = useClipboard()
++  const configCtx = useConfig()
++  const dimensions = useTerminalDimensions()
++
++  const [config, setConfig] = createSignal<EgressConfig | null>(null)
++  const [state, setState] = createSignal<EgressState | null>(null)
++  const [capabilities, setCapabilities] = createSignal<EgressCapabilities | null>(null)
++  const [uiMode, setUiMode] = createSignal<EgressUiMode>(readEgressUiMode())
++  const [tab, setTab] = createSignal<TabId>("overview")
++  const [errorDetail, setErrorDetail] = createSignal("")
++  const [loading, setLoading] = createSignal(true)
++  const [saving, setSaving] = createSignal(false)
++  const [resetting, setResetting] = createSignal(false)
++  const [probing, setProbing] = createSignal(false)
++  const [testingId, setTestingId] = createSignal<string | null>(null)
++  const [harvesting, setHarvesting] = createSignal(false)
++  const [installing, setInstalling] = createSignal(false)
++  const [showIp, setShowIp] = createSignal(false)
++  const [workerScriptOpen, setWorkerScriptOpen] = createSignal(false)
++  const [copied, setCopied] = createSignal(false)
++  const [focusId, setFocusId] = createSignal("view-simple")
++
++  // Draft fields (inline "inputs" open an overlay editor on demand)
++  const [workerUrl, setWorkerUrl] = createSignal("")
++  const [workerLabel, setWorkerLabel] = createSignal("")
++  const [workerToken, setWorkerToken] = createSignal("")
++  const [wgLabel, setWgLabel] = createSignal("")
++  const [wgConf, setWgConf] = createSignal("")
++  const [sshTarget, setSshTarget] = createSignal("")
++  const [sshPort, setSshPort] = createSignal("22")
++  const [sshKey, setSshKey] = createSignal("")
++  const [sshLabel, setSshLabel] = createSignal("")
++  const [proxyDraft, setProxyDraft] = createSignal("")
++  const [hostDraft, setHostDraft] = createSignal("")
++
++  // Overlay editor state
++  const [overlay, setOverlay] = createSignal<Overlay | null>(null)
++  const [overlayValue, setOverlayValue] = createSignal("")
++  const [overlayIndex, setOverlayIndex] = createSignal(0)
++  const [overlayBusy, setOverlayBusy] = createSignal(false)
++  const [overlayInputRef, setOverlayInputRef] = createSignal<InputRenderable>()
++  const [overlayTextareaRef, setOverlayTextareaRef] = createSignal<TextareaRenderable>()
++  let scrollRef: ScrollBoxRenderable | undefined
++
++  const cfg = () => (config() ?? {}) as EgressConfig
++  const st = () => (state() ?? {}) as EgressState
++  const caps = () => (capabilities() ?? {}) as EgressCapabilities
++  const workers = () => (Array.isArray(cfg().cloudflareWorkers) ? cfg().cloudflareWorkers : []) as WorkerRec[]
++  const wgProfiles = () => (Array.isArray(cfg().wireguardProfiles) ? cfg().wireguardProfiles : []) as WireguardRec[]
++  const sshTunnels = () => (Array.isArray(cfg().sshTunnels) ? cfg().sshTunnels : []) as SshRec[]
++  const proxies = () => (Array.isArray(cfg().proxies) ? cfg().proxies : []) as ProxyRec[]
++  const history = () => (Array.isArray(st().history) ? st().history : []) as HistoryRec[]
++  const customHosts = () => (Array.isArray(cfg().customHosts) ? cfg().customHosts : []) as string[]
++  const failoverOrder = () => (Array.isArray(cfg().failoverOrder) ? cfg().failoverOrder : []) as string[]
++  const enabled = () => cfg().enabled === true
++  const mode = () => String(cfg().mode ?? "auto")
++  const activeMethod = () => String(cfg().activeMethod ?? "auto")
++  const targetScope = () => String(cfg().targetScope ?? cfg().targetHostScope ?? "metered")
++  const autoRotate = () => cfg().autoRotateOnLimit === true
++  const autoResume = () => cfg().autoResumeOnRotate === true
++  const rotateIdentity = () => cfg().rotateIdentity === true
++  const maxRotations = () => Number(cfg().maxRotationsPerHour ?? cfg().maxRotations ?? 20)
++  const cooldownSec = () => Math.round(Number(cfg().cooldownMs ?? 30_000) / 1000)
++  const proactive = () => Number(cfg().proactiveRotateEvery ?? 0)
++  const torSocks = () => Number(cfg().torSocksPort ?? 9150)
++  const torControl = () => Number(cfg().torControlPort ?? 9151)
++  const chainViaWarp = () => cfg().chainProxiesViaWarp === true
++  const autoHarvest = () => cfg().autoHarvestFreeProxies === true || cfg().autoHarvest === true
++  const pill = () => pillState({ config: config(), state: state(), capabilities: capabilities() })
++
++  const toneColor = (tone: string) => {
++    if (tone === "protected") return theme.text.feedback.success.base
++    if (tone === "armed") return theme.text.feedback.warning.base
++    if (tone === "rotating") return theme.text.feedback.info.base
++    return theme.text.muted
++  }
++
++  const toast = (title: string, message: string, variant: "info" | "success" | "warning" | "error") => {
++    props.context.ui.toast.show({ title, message, variant })
++  }
++
++  // --- data loading --------------------------------------------------------
++
++  let loadSeq = 0
++  const load = async (quiet = false) => {
++    const seq = ++loadSeq
++    if (!quiet) setLoading(true)
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress")
++      if (seq !== loadSeq) return
++      if (data.config) setConfig(data.config)
++      if (data.state) setState(data.state)
++      if (data.capabilities) setCapabilities(data.capabilities)
++      setErrorDetail("")
++    } catch (cause) {
++      if (seq !== loadSeq) return
++      setErrorDetail(errorText(cause))
++    } finally {
++      if (seq === loadSeq) setLoading(false)
++    }
++  }
++
++  const applyResponse = (data: EgressResponse) => {
++    if (data.config) setConfig(data.config)
++    if (data.state) setState(data.state)
++    if (data.capabilities) setCapabilities(data.capabilities)
++  }
++
++  const patch = async (payload: Record<string, unknown>): Promise<boolean> => {
++    if (saving()) return false
++    setSaving(true)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/config", "POST", payload)
++      applyResponse(data)
++      props.onChanged?.()
++      return true
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++      return false
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  const probe = async () => {
++    if (probing() || saving()) return
++    setProbing(true)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/probe", "POST", {})
++      applyResponse(data)
++      props.onChanged?.()
++      const result = data.probe
++      if (result?.ok) {
++        toast(
++          `Egress IP: ${result.ip ?? "?"}`,
++          `${methodFull(data.config?.activeMethod ?? activeMethod())}${result.colo ? ` · CF Colo ${result.colo}` : ""} (${result.latencyMs ?? 0}ms)`,
++          "success",
++        )
++      } else {
++        toast("Egress probe failed", result?.error || "Could not reach trace endpoint", "error")
++      }
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setProbing(false)
++    }
++  }
++
++  const rotate = async (method?: string) => {
++    if (saving() || st().rotating) return
++    setResetting(true)
++    setSaving(true)
++    setErrorDetail("")
++    try {
++      const body: Record<string, unknown> = { reason: "manual trigger" }
++      if (method) body.method = method
++      const data = await bridgeRequest<EgressResponse>("/egress/rotate", "POST", body)
++      applyResponse(data)
++      props.onChanged?.()
++      const result = data.result
++      toast(
++        data.ok ? "IP & Identity Rotated" : "Rotation Failed",
++        result?.toIp
++          ? `${result.fromIp ?? "?"} → ${result.toIp}${result.colo ? ` (${result.colo})` : ""}`
++          : (result?.detail ?? "No rotation method succeeded"),
++        data.ok ? "success" : "error",
++      )
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setResetting(false)
++      setSaving(false)
++    }
++  }
++
++  const setUi = (next: EgressUiMode) => {
++    setUiMode(next)
++    writeEgressUiMode(next)
++    setFocusId(next === "simple" ? "view-simple" : "view-advanced")
++  }
++
++  const setTabAndFocus = (next: TabId) => {
++    setTab(next)
++    setFocusId(`tab-${next}`)
++  }
++
++  onMount(() => {
++    void load()
++    const timer = setInterval(() => {
++      if (!loading() && (st().rotating || resetting())) void load(true)
++    }, 1500)
++    onCleanup(() => clearInterval(timer))
++  })
++
++  // --- egress actions ------------------------------------------------------
++
++  const runWarp = async (action: string) => {
++    if (saving()) return
++    setSaving(true)
++    setErrorDetail("")
++    if (action === "install") {
++      setInstalling(true)
++      toast("Downloading Cloudflare WARP…", "Fetching official Cloudflare WARP installer and launching setup.", "info")
++    }
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/warp", "POST", { action })
++      applyResponse(data)
++      if (!data.capabilities?.warpInstalled && data.output) setErrorDetail(String(data.output))
++      props.onChanged?.()
++      const out = String(data.output ?? "").slice(0, 140) || (data.ok ? "Done" : "Failed")
++      toast(`WARP ${action}`, out, data.ok ? "success" : "error")
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      if (action === "install") setInstalling(false)
++      setSaving(false)
++    }
++  }
++
++  const copyWorker = () => {
++    const text = String(caps().workerTemplate ?? WORKER_TEMPLATE)
++    void clipboard
++      .write(text)
++      .then(() => {
++        setCopied(true)
++        setTimeout(() => setCopied(false), 1800)
++      })
++      .catch((cause) => toast("Copy failed", errorText(cause), "error"))
++  }
++
++  const fallbackDownload = () => {
++    void clipboard
++      .write(WARP_DOWNLOAD_URL)
++      .then(() => toast("Browser Download", `Copied ${WARP_DOWNLOAD_URL} — install Cloudflare WARP manually`, "info"))
++      .catch(() => toast("Browser Download", `Open ${WARP_DOWNLOAD_URL} to download Cloudflare WARP`, "info"))
++  }
++
++  const addWorker = async () => {
++    if (saving()) return
++    const raw = workerUrl().trim()
++    if (!raw || !config()) return
++    let normalized = raw
++    if (!/^https?:\/\//i.test(normalized)) normalized = `https://${normalized}`
++    try {
++      normalized = new URL(normalized).toString().replace(/\/+$/, "")
++    } catch {
++      setErrorDetail("Enter a valid Cloudflare Worker URL (e.g. https://proxy.name.workers.dev)")
++      return
++    }
++    const record: WorkerRec = {
++      id: newItemId("cfw"),
++      url: normalized,
++      ...(workerLabel().trim() ? { label: workerLabel().trim() } : {}),
++      ...(workerToken().trim() ? { token: workerToken().trim() } : {}),
++      enabled: true,
++    }
++    const next = [...workers(), record]
++    const ok = await patch({
++      cloudflareWorkers: next,
++      activeWorkerIndex: next.length - 1,
++      ...(mode() === "auto" && activeMethod() === "direct" ? { activeMethod: "cloudflare-worker" } : {}),
++      probe: true,
++    })
++    if (ok) {
++      setWorkerUrl("")
++      setWorkerLabel("")
++      setWorkerToken("")
++    }
++  }
++
++  const addWireguard = async () => {
++    if (saving()) return
++    const text = wgConf().trim()
++    if (!text || !config()) return
++    if (!/\[Interface\]/i.test(text) || !/\[Peer\]/i.test(text)) {
++      setErrorDetail("WireGuard .conf must contain [Interface] and [Peer] sections")
++      return
++    }
++    const endpoint = /^\s*Endpoint\s*=\s*([^\r\n#;]+)/im.exec(text)?.[1]?.trim()
++    const label = wgLabel().trim() || (endpoint ? `WG (${endpoint})` : `WG #${wgProfiles().length + 1}`)
++    const record: WireguardRec = {
++      id: newItemId("wg"),
++      label,
++      configText: text,
++      ...(endpoint ? { endpoint } : {}),
++      socksPort: 0,
++      enabled: true,
++    }
++    const ok = await patch({ wireguardProfiles: [...wgProfiles(), record] })
++    if (ok) {
++      setWgConf("")
++      setWgLabel("")
++    }
++  }
++
++  const importWireguard = async (text: string): Promise<boolean> => {
++    const trimmed = text.trim()
++    if (!/\[Interface\]/i.test(trimmed) || !/\[Peer\]/i.test(trimmed)) {
++      setErrorDetail("No valid WireGuard .conf files found (expected [Interface] and [Peer] sections)")
++      return false
++    }
++    const endpoint = /^\s*Endpoint\s*=\s*([^\r\n#;]+)/im.exec(trimmed)?.[1]?.trim()
++    const record: WireguardRec = {
++      id: newItemId("wg"),
++      label: endpoint ? `WG (${endpoint})` : `WG #${wgProfiles().length + 1}`,
++      configText: trimmed,
++      ...(endpoint ? { endpoint } : {}),
++      socksPort: 0,
++      enabled: true,
++    }
++    const ok = await patch({ wireguardProfiles: [...wgProfiles(), record] })
++    if (ok) toast("Imported 1 WireGuard tunnel", "Click Test or Use to verify exit IPs", "success")
++    return ok
++  }
++
++  const addSsh = async () => {
++    if (saving()) return
++    const target = sshTarget().trim()
++    if (!target || !config()) return
++    const at = target.lastIndexOf("@")
++    if (at <= 0 || at === target.length - 1) {
++      setErrorDetail("Enter SSH target as user@host (e.g. ubuntu@1.2.3.4)")
++      return
++    }
++    const username = target.slice(0, at).trim()
++    const tail = target.slice(at + 1).trim()
++    const colon = tail.lastIndexOf(":")
++    const host = colon > 0 && /^\d+$/.test(tail.slice(colon + 1)) ? tail.slice(0, colon) : tail
++    const port = colon > 0 && /^\d+$/.test(tail.slice(colon + 1)) ? Number(tail.slice(colon + 1)) : Number(sshPort().trim()) || 22
++    const record: SshRec = {
++      id: newItemId("ssh"),
++      label: sshLabel().trim() || `${username}@${host}`,
++      host,
++      port,
++      username,
++      ...(sshKey().trim() ? { identityFile: sshKey().trim() } : {}),
++      socksPort: 0,
++      enabled: true,
++    }
++    const ok = await patch({ sshTunnels: [...sshTunnels(), record] })
++    if (ok) {
++      setSshTarget("")
++      setSshPort("22")
++      setSshKey("")
++      setSshLabel("")
++    }
++  }
++
++  const testWireguard = async (item: WireguardRec) => {
++    setTestingId(item.id ?? null)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/test-node", "POST", {
++        kind: "wireguard",
++        profileId: item.id,
++      })
++      applyResponse(data)
++      const p = data.probe
++      toast(
++        data.ok ? `Tunnel OK (${p?.latencyMs ?? 0}ms)` : "Tunnel Probe Failed",
++        data.ok
++          ? `${p?.ip ?? "?"}${p?.country ? ` · ${p.country}` : ""}`
++          : (p?.error || "Unreachable"),
++        data.ok ? "success" : "error",
++      )
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setTestingId(null)
++    }
++  }
++
++  const testSsh = async (item: SshRec) => {
++    setTestingId(item.id ?? null)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/test-node", "POST", {
++        kind: "ssh-tunnel",
++        tunnelId: item.id,
++      })
++      applyResponse(data)
++      const p = data.probe
++      toast(
++        data.ok ? `SSH Tunnel OK (${p?.latencyMs ?? 0}ms)` : "SSH Probe Failed",
++        data.ok
++          ? `${p?.ip ?? "?"}${p?.country ? ` · ${p.country}` : ""}`
++          : (p?.error || "Unreachable"),
++        data.ok ? "success" : "error",
++      )
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setTestingId(null)
++    }
++  }
++
++  const testNode = async (kind: string, item: { id?: string; url?: string; token?: string }, viaWarp?: boolean) => {
++    setTestingId(item.id ?? null)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/test-node", "POST", {
++        kind,
++        url: item.url,
++        token: item.token,
++        ...(typeof viaWarp === "boolean" ? { viaWarp } : {}),
++      })
++      applyResponse(data)
++      const p = data.probe
++      toast(
++        data.ok ? `${viaWarp ? "WARP → Proxy OK" : "Node OK"} (${p?.latencyMs ?? 0}ms)` : "Node Probe Failed",
++        data.ok
++          ? `${p?.ip ?? "?"}${p?.country ? ` · ${p.country}` : ""}${p?.colo ? ` · ${p.colo}` : ""}`
++          : (p?.error || "Unreachable"),
++        data.ok ? "success" : "error",
++      )
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setTestingId(null)
++    }
++  }
++
++  const testAllProxies = async () => {
++    if (saving() || proxies().length === 0) return
++    setSaving(true)
++    setErrorDetail("")
++    try {
++      const list = proxies()
++      for (let index = 0; index < list.length; index += 4) {
++        const batch = list.slice(index, index + 4)
++        setTestingId(batch[0]?.id ?? null)
++        await Promise.all(
++          batch.map((item) =>
++            bridgeCall("/egress/test-node", "POST", {
++              kind: "proxy-pool",
++              url: item.url,
++              viaWarp: !!(item.viaWarp ?? chainViaWarp()),
++            }).catch(() => undefined),
++          ),
++        )
++      }
++      await load(true)
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setTestingId(null)
++      setSaving(false)
++    }
++  }
++
++  const addProxies = async () => {
++    if (saving() || !config()) return
++    const lines = proxyDraft()
++      .split(/[\r\n,;]+/)
++      .map((line) => line.trim())
++      .filter(Boolean)
++    if (lines.length === 0) return
++    const seen = new Set(proxies().map((item) => String(item.url ?? "")))
++    const added: ProxyRec[] = []
++    for (const line of lines) {
++      const url = normalizeProxyUrl(line)
++      if (!url || seen.has(url)) continue
++      seen.add(url)
++      added.push({
++        id: newItemId("prx"),
++        url,
++        source: "user",
++        ...(chainViaWarp() ? { viaWarp: true } : {}),
++        enabled: true,
++      })
++    }
++    if (added.length === 0) {
++      setErrorDetail(
++        "No valid new proxy URLs found (use host:port, host:port:user:pass, http://, https://, socks5://, or socks4://)",
++      )
++      return
++    }
++    const next = [...proxies(), ...added]
++    const offset = proxies().length
++    const order = failoverOrder()
++    const proxiesFirst = order.indexOf("proxy-pool") < order.indexOf("cloudflare-warp")
++    const ok = await patch({
++      enabled: true,
++      proxies: next,
++      activeProxyIndex: offset,
++      ...(mode() === "auto" && (activeMethod() === "direct" || chainViaWarp() || proxiesFirst)
++        ? { activeMethod: "proxy-pool" }
++        : {}),
++      probe: true,
++    })
++    if (ok) {
++      setProxyDraft("")
++      toast(
++        `Added ${added.length} custom prox${added.length === 1 ? "y" : "ies"}`,
++        chainViaWarp()
++          ? "Chained through Cloudflare WARP (WARP → Custom Proxy)"
++          : "Active with Cloudflare WARP failover",
++        "success",
++      )
++    }
++  }
++
++  const harvestProxies = async () => {
++    if (saving()) return
++    setHarvesting(true)
++    setSaving(true)
++    setErrorDetail("")
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/harvest", "POST", {})
++      applyResponse(data)
++      props.onChanged?.()
++      toast(
++        data.ok ? `Free Proxy Pool Ready (${data.totalPool ?? 0})` : "Free Proxy Harvest",
++        String(data.detail ?? ""),
++        data.ok ? "success" : "error",
++      )
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setHarvesting(false)
++      setSaving(false)
++    }
++  }
++
++  const clearBurnt = async () => {
++    if (saving()) return
++    setSaving(true)
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/clear-burnt", "POST", {})
++      applyResponse(data)
++      props.onChanged?.()
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  const clearHistory = async () => {
++    if (saving()) return
++    setSaving(true)
++    try {
++      const data = await bridgeRequest<EgressResponse>("/egress/clear-history", "POST", {})
++      applyResponse(data)
++      props.onChanged?.()
++    } catch (cause) {
++      setErrorDetail(errorText(cause))
++    } finally {
++      setSaving(false)
++    }
++  }
++
++  const toggleProxyWarp = (index: number) => {
++    const list = proxies()
++    const chain = chainViaWarp()
++    const next = list.map((item, at) => {
++      if (at !== index) return item
++      const current = !!(item.viaWarp ?? chain)
++      return { ...item, viaWarp: !current }
++    })
++    void patch({ proxies: next })
++  }
++
++  const simplePreset = (kind: "chain-via-warp" | "proxies-first" | "warp-first") => {
++    if (!config() || saving()) return
++    const hasCustom = proxies().some((item) => item.enabled && item.source !== "auto-free")
++    if (kind === "chain-via-warp") {
++      void patch({
++        enabled: true,
++        mode: "auto",
++        chainProxiesViaWarp: true,
++        failoverOrder: withProxyOrder(failoverOrder(), true),
++        activeMethod: hasCustom ? "proxy-pool" : "cloudflare-warp",
++        autoRotateOnLimit: true,
++        autoResumeOnRotate: true,
++        probe: true,
++      })
++      return
++    }
++    if (kind === "proxies-first") {
++      void patch({
++        enabled: true,
++        mode: "auto",
++        chainProxiesViaWarp: false,
++        failoverOrder: withProxyOrder(failoverOrder(), true),
++        activeMethod: hasCustom ? "proxy-pool" : "cloudflare-warp",
++        autoRotateOnLimit: true,
++        autoResumeOnRotate: true,
++        probe: true,
++      })
++      return
++    }
++    void patch({
++      enabled: true,
++      mode: "auto",
++      chainProxiesViaWarp: false,
++      failoverOrder: withProxyOrder(failoverOrder(), false),
++      activeMethod: "cloudflare-warp",
++      autoRotateOnLimit: true,
++      autoResumeOnRotate: true,
++      probe: true,
++    })
++  }
++
++  const addHost = () => {
++    const host = hostDraft().trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0]
++    if (!host || !config()) return
++    if (customHosts().includes(host)) {
++      setHostDraft("")
++      return
++    }
++    setHostDraft("")
++    void patch({ customHosts: [...customHosts(), host] })
++  }
++
++  const moveFailover = (index: number, delta: number) => {
++    const list = failoverOrder()
++    const target = index + delta
++    if (target < 0 || target >= list.length) return
++    const next = [...list]
++    const [item] = next.splice(index, 1)
++    next.splice(target, 0, item!)
++    void patch({ failoverOrder: next })
++  }
++
++  const modeBadge = (id: string) => {
++    if (!config()) return "—"
++    if (id === "wireguard") {
++      const count = wgProfiles().filter((item) => item.enabled).length
++      return count > 0 ? `${count} tunnel${count === 1 ? "" : "s"}` : "No .conf added"
++    }
++    if (id === "ssh-tunnel") {
++      const count = sshTunnels().filter((item) => item.enabled).length
++      return count > 0 ? `${count} SSH host${count === 1 ? "" : "s"}` : caps().sshInstalled ? "ssh Ready" : "ssh Missing"
++    }
++    if (id === "cloudflare-worker") {
++      const count = workers().filter((item) => item.enabled).length
++      return count > 0 ? `${count} worker${count === 1 ? "" : "s"}` : "Not configured"
++    }
++    if (id === "cloudflare-warp") return caps().warpInstalled ? (caps().warpStatusText || "Installed") : "Not installed"
++    if (id === "proxy-pool") {
++      const count = proxies().filter((item) => item.enabled).length
++      return count > 0 ? `${count} prox${count === 1 ? "y" : "ies"}` : "Empty pool"
++    }
++    if (id === "tor") return caps().torPortOpen ? `Port ${caps().activeTorPort}` : caps().torBundled ? "Bundled" : "Not running"
++    if (id === "auto") return "Multi-hop"
++    return "Always ready"
++  }
++
++  const warpBadge = () => {
++    const c = capabilities()
++    if (!c) return "Checking…"
++    if (!c.warpInstalled) return "Not installed"
++    if (c.warpConnected && c.warpProxyOpen !== false) return "Connected"
++    if (/connecting/i.test(c.warpStatusText ?? "")) return "Connecting…"
++    return "Disconnected"
++  }
++
++  const simpleModes = createMemo(() => {
++    const t = config()
++    const c = capabilities()
++    return [
++      {
++        id: "auto",
++        title: "Automatic (Recommended)",
++        badge: t?.enabled && t.mode === "auto" ? "Active" : "Hands-Free",
++        desc: "Best for almost everyone. Automatically keeps Arcode usage reset running with zero setup.",
++        selected: !!(t?.enabled && t.mode === "auto"),
++        onSelect: () =>
++          void patch({
++            enabled: true,
++            mode: "auto",
++            autoRotateOnLimit: true,
++            autoResumeOnRotate: true,
++            warpRotateMode: "tunnel",
++            probe: true,
++          }),
++      },
++      {
++        id: "cloudflare-warp",
++        title: "Cloudflare WARP",
++        badge: warpBadge(),
++        desc: "Fast Cloudflare privacy tunnel. Recommended primary path for smooth Arcode limits.",
++        selected: !!(t?.enabled && t.mode === "cloudflare-warp"),
++        onSelect: () =>
++          void patch({ enabled: true, mode: "cloudflare-warp", activeMethod: "cloudflare-warp", probe: true }),
++      },
++      {
++        id: "tor",
++        title: "Built-in Backup Shield",
++        badge: c?.torPortOpen ? "Ready" : c?.torBundled ? "Built-in" : "Offline",
++        desc: "Already built inside arcode — works right away even if WARP is blocked on your network.",
++        selected: !!(t?.enabled && t.mode === "tor"),
++        onSelect: () => void patch({ enabled: true, mode: "tor", activeMethod: "tor", probe: true }),
++      },
++      {
++        id: "direct",
++        title: "Turn Shield Off",
++        badge: !t?.enabled || t.mode === "direct" ? "Off" : "Standard",
++        desc: "Use your normal internet connection directly without usage limit resetting.",
++        selected: !t?.enabled || t.mode === "direct",
++        onSelect: () => void patch({ enabled: false, mode: "direct", activeMethod: "direct", probe: true }),
++      },
++    ]
++  })
++
++  const methodLine = () => {
++    const t = config()
++    if (!t) return "Direct Egress"
++    if (!t.enabled) return methodFull("direct")
++    if (t.mode === "auto") {
++      return t.activeMethod !== "direct" ? `Automatic · ${methodFull(t.activeMethod)}` : "Automatic"
++    }
++    return methodFull(t.activeMethod)
++  }
++
++  const modeSub = () => {
++    const t = config()
++    const c = capabilities()
++    if (t?.enabled && t.activeMethod === "cloudflare-warp" && c?.warpStatusText) return c.warpStatusText
++    const count = Array.isArray(st().rotationsLastHour) ? st().rotationsLastHour!.length : 0
++    return `${t?.autoRotateOnLimit ? "Auto-reset active" : "Manual mode"} · ${count} resets this hour`
++  }
++
++  // --- focus order ---------------------------------------------------------
++
++  type FocusItem = { id: string; disabled: boolean }
++  const focusItems = createMemo<FocusItem[]>(() => {
++    const list: FocusItem[] = []
++    const add = (id: string, off = false) => list.push({ id, disabled: off })
++    add("view-simple")
++    add("view-advanced")
++    if (!config()) {
++      add("done")
++      return list
++    }
++    add("show-ip", !st().currentIp)
++    add("test-connection", probing() || saving())
++    add("reset-limit", saving() || !!st().rotating || resetting())
++    add("sw-enabled", saving())
++    add("sw-rotate", saving())
++    add("sw-resume", saving())
++    if (uiMode() === "advanced") add("sw-identity", saving())
++    if (uiMode() === "simple") {
++      if (enabled() && (activeMethod() === "cloudflare-warp" || mode() === "cloudflare-warp")) {
++        add("warp-quick", saving() || installing())
++      }
++      if (enabled() && ["wireguard", "ssh-tunnel", "cloudflare-worker"].includes(activeMethod())) {
++        add("manage-advanced", saving())
++      }
++      for (const item of simpleModes()) add(`mode-${item.id}`, saving())
++      if (proxies().length > 0) add("quick-test-all", saving() || testingId() !== null)
++      add("preset-proxies-first", saving())
++      add("preset-warp-first", saving())
++      add("preset-chain-via-warp", saving())
++      add("proxy-input", saving())
++      add("add-proxies", saving() || !proxyDraft().trim())
++      proxies().forEach((item, index) => {
++        if (item.source === "auto-free") return
++        add(`proxy-${index}-warp`, saving())
++        add(`proxy-${index}-test`, saving() || testingId() === item.id)
++        add(`proxy-${index}-use`, saving())
++        add(`proxy-${index}-remove`, saving())
++      })
++      add("simple-auto-rotate", saving())
++      add("simple-auto-resume", saving())
++      add("show-advanced", saving())
++    } else {
++      add("tab-overview")
++      add("tab-wireguard")
++      add("tab-cloudflare")
++      add("tab-proxies")
++      add("tab-activity")
++      if (tab() === "overview") {
++        for (const item of MODES) add(`mode-${item.id}`, saving())
++        const order = failoverOrder()
++        order.forEach((_, index) => {
++          add(`fail-${index}-up`, saving() || index === 0)
++          add(`fail-${index}-down`, saving() || index === order.length - 1)
++        })
++        add("proactive-rotate", saving())
++        add("target-scope", saving())
++        if (targetScope() === "custom") {
++          add("custom-host-input", saving())
++          add("add-host", saving() || !hostDraft().trim())
++          customHosts().forEach((_, index) => add(`host-${index}-remove`, saving()))
++        }
++        add("max-rotations", saving())
++        add("cooldown-sec", saving())
++      } else if (tab() === "wireguard") {
++        add("wg-import", saving())
++        add("wg-label", saving())
++        add("wg-conf", saving())
++        add("add-wg", saving() || !wgConf().trim())
++        wgProfiles().forEach((item, index) => {
++          add(`wg-${index}-test`, saving() || testingId() === item.id)
++          add(`wg-${index}-use`, saving())
++          add(`wg-${index}-remove`, saving())
++        })
++        add("ssh-target", saving())
++        add("ssh-port", saving())
++        add("ssh-key", saving())
++        add("ssh-label", saving())
++        add("add-ssh", saving() || !sshTarget().trim())
++        sshTunnels().forEach((item, index) => {
++          add(`ssh-${index}-test`, saving() || testingId() === item.id)
++          add(`ssh-${index}-use`, saving())
++          add(`ssh-${index}-remove`, saving())
++        })
++      } else if (tab() === "cloudflare") {
++        add("toggle-worker-script")
++        if (workerScriptOpen()) add("copy-worker")
++        add("worker-url", saving())
++        add("worker-label", saving())
++        add("worker-token", saving())
++        add("add-worker", saving() || !workerUrl().trim())
++        workers().forEach((item, index) => {
++          add(`worker-${index}-test`, saving() || testingId() === item.id)
++          add(`worker-${index}-use`, saving())
++          add(`worker-${index}-remove`, saving())
++        })
++        if (!caps().warpInstalled) {
++          add("warp-install", saving() || installing())
++          add("warp-download", saving())
++        }
++        add("warp-connect", saving() || !caps().warpInstalled)
++        add("warp-mode-proxy", saving() || !caps().warpInstalled)
++        add("warp-mode-warp", saving() || !caps().warpInstalled)
++        add("warp-rotate", saving() || !caps().warpInstalled)
++        add("warp-url", saving())
++        add("warp-rotate-mode", saving())
++        add("warp-chain", saving())
++      } else if (tab() === "proxies") {
++        add("harvest", saving() || harvesting())
++        add("test-all-proxies", saving() || proxies().length === 0)
++        add("clear-burnt", saving())
++        add("chain-via-warp", saving())
++        add("auto-harvest", saving())
++        add("proxy-input", saving())
++        add("add-proxies", saving() || !proxyDraft().trim())
++        proxies().forEach((item, index) => {
++          add(`proxy-${index}-warp`, saving())
++          add(`proxy-${index}-test`, saving() || testingId() === item.id)
++          add(`proxy-${index}-use`, saving())
++          add(`proxy-${index}-remove`, saving())
++        })
++        add("tor-socks", saving())
++        add("tor-control", saving())
++        add("tor-newnym", saving())
++      } else {
++        add("clear-log", saving() || history().length === 0)
++      }
++    }
++    add("done")
++    return list
++  })
++
++  const enabledFocus = createMemo(() => focusItems().filter((item) => !item.disabled))
++  const isDisabled = (id: string) => focusItems().some((item) => item.id === id && item.disabled)
++  const isFocused = (id: string) => focusId() === id && !overlay()
++
++  const moveFocus = (delta: number) => {
++    const list = enabledFocus()
++    if (list.length === 0) return
++    const index = list.findIndex((item) => item.id === focusId())
++    const next = index < 0 ? (delta > 0 ? 0 : list.length - 1) : (index + delta + list.length) % list.length
++    setFocusId(list[next]!.id)
++  }
++
++  createEffect(() => {
++    const list = focusItems()
++    const current = focusId()
++    if (!list.some((item) => item.id === current)) {
++      const first = enabledFocus()[0]
++      setFocusId(first?.id ?? "done")
++    }
++  })
++
++  createEffect(() => {
++    const id = focusId()
++    if (overlay()) return
++    if (!focusItems().some((item) => item.id === id)) return
++    if (id.startsWith("view-") || id.startsWith("show-") || id.startsWith("test-") || id.startsWith("reset-") || id.startsWith("sw-")) return
++    setTimeout(() => {
++      const box = scrollRef
++      if (!box || box.isDestroyed) return
++      try {
++        box.scrollChildIntoView(`shield-${id}`)
++      } catch {}
++    }, 0)
++  })
++
++  // --- overlay editors -----------------------------------------------------
++
++  const openInput = (
++    title: string,
++    value: string,
++    placeholder: string,
++    onSave: (value: string) => Promise<boolean> | boolean,
++    hint?: string,
++  ) => {
++    if (saving()) return
++    setOverlayValue(value)
++    setOverlay({ kind: "input", title, value, placeholder, hint, onSave })
++  }
++
++  const openTextarea = (
++    title: string,
++    value: string,
++    placeholder: string,
++    onSave: (value: string) => Promise<boolean> | boolean,
++    hint?: string,
++  ) => {
++    if (saving()) return
++    setOverlayValue(value)
++    setOverlay({ kind: "textarea", title, value, placeholder, hint, onSave })
++  }
++
++  const openSelect = (
++    title: string,
++    value: string,
++    options: Array<{ label: string; value: string }>,
++    onSave: (value: string) => Promise<boolean> | boolean,
++  ) => {
++    if (saving()) return
++    const index = Math.max(
++      0,
++      options.findIndex((option) => option.value === value),
++    )
++    setOverlayIndex(index)
++    setOverlay({ kind: "select", title, value, options, onSave })
++  }
++
++  const closeOverlay = () => {
++    if (overlayBusy()) return
++    setOverlay(null)
++  }
++
++  const submitOverlay = async () => {
++    const current = overlay()
++    if (!current || overlayBusy()) return
++    const value =
++      current.kind === "select" ? (current.options[overlayIndex()]?.value ?? current.value) : overlayValue()
++    setOverlayBusy(true)
++    try {
++      const accepted = await current.onSave(value)
++      if (accepted) setOverlay(null)
++    } finally {
++      setOverlayBusy(false)
++    }
++  }
++
++  createEffect(() => {
++    const current = overlay()
++    if (!current) return
++    const input = current.kind === "input" ? overlayInputRef() : undefined
++    const area = current.kind === "textarea" ? overlayTextareaRef() : undefined
++    const target = input ?? area
++    if (!target || target.isDestroyed) return
++    setTimeout(() => {
++      if (target.isDestroyed) return
++      const open = overlay()
++      if (!open || open.kind !== current.kind) return
++      target.focus()
++    }, 0)
++  })
++
++  const activate = (id: string) => {
++    if (isDisabled(id)) return
++    if (id === "done") {
++      if (!saving()) dialog.clear()
++      return
++    }
++    if (id === "view-simple") return setUi("simple")
++    if (id === "view-advanced") return setUi("advanced")
++    if (id === "show-advanced") return setUi("advanced")
++    if (id === "manage-advanced") return setUi("advanced")
++    if (id === "show-ip") return setShowIp((value) => !value)
++    if (id === "test-connection") return void probe()
++    if (id === "reset-limit" || id === "tor-newnym") {
++      return void rotate(id === "tor-newnym" ? "tor" : undefined)
++    }
++    if (id === "sw-enabled") return void patch({ enabled: !enabled() })
++    if (id === "sw-rotate" || id === "simple-auto-rotate") return void patch({ autoRotateOnLimit: !autoRotate() })
++    if (id === "sw-resume" || id === "simple-auto-resume") return void patch({ autoResumeOnRotate: !autoResume() })
++    if (id === "sw-identity") return void patch({ rotateIdentity: !rotateIdentity() })
++    if (id === "warp-quick") {
++      return void runWarp(caps().warpInstalled ? "connect" : "install")
++    }
++    if (id.startsWith("mode-")) {
++      const target = id.slice(5)
++      if (uiMode() === "simple") {
++        const simple = simpleModes().find((item) => item.id === target)
++        simple?.onSelect()
++      } else {
++        void patch({ mode: target, ...(target === "auto" ? {} : { activeMethod: target }), probe: true })
++      }
++      return
++    }
++    if (id.startsWith("tab-")) return setTabAndFocus(id.slice(4) as TabId)
++    if (id.startsWith("fail-")) {
++      const [, indexText, direction] = id.split("-")
++      return moveFailover(Number(indexText), direction === "up" ? -1 : 1)
++    }
++    if (id === "proactive-rotate") {
++      return openSelect("Proactive IP Rotation", String(proactive()), PROACTIVE_OPTIONS, async (value) => {
++        return patch({ proactiveRotateEvery: Number(value) || 0 })
++      })
++    }
++    if (id === "target-scope") {
++      return openSelect("Target Host Scope", targetScope(), TARGET_OPTIONS, async (value) => {
++        return patch({ targetScope: value })
++      })
++    }
++    if (id === "custom-host-input") {
++      return openInput("Target Host Scope — Custom Host", hostDraft(), "api.example.com", (value) => {
++        setHostDraft(value)
++        return true
++      })
++    }
++    if (id === "add-host") return addHost()
++    if (id.startsWith("host-") && id.endsWith("-remove")) {
++      const index = Number(id.split("-")[1])
++      const host = customHosts()[index]
++      if (host === undefined) return
++      return void patch({ customHosts: customHosts().filter((item) => item !== host) })
++    }
++    if (id === "max-rotations") {
++      return openInput(
++        "Max Rotations / Hour",
++        String(maxRotations()),
++        "20",
++        async (value) => patch({ maxRotationsPerHour: Math.max(1, Number(value) || 30) }),
++        "1–200",
++      )
++    }
++    if (id === "cooldown-sec") {
++      return openInput(
++        "Auto Cooldown (sec)",
++        String(cooldownSec()),
++        "30",
++        async (value) => patch({ cooldownMs: Math.max(0, Number(value) || 0) * 1000 }),
++        "0–300",
++      )
++    }
++    if (id === "wg-import") {
++      return openTextarea(
++        "Import .conf Files",
++        "",
++        "[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = ...\nAllowedIPs = 0.0.0.0/0\nEndpoint = ...:51820",
++        importWireguard,
++        "Paste a WireGuard .conf file",
++      )
++    }
++    if (id === "wg-label") {
++      return openInput("Region label", wgLabel(), "Region label (e.g. Proton NL-Free #1)", (value) => {
++        setWgLabel(value)
++        return true
++      })
++    }
++    if (id === "wg-conf") {
++      return openTextarea(
++        "WireGuard .conf",
++        wgConf(),
++        "[Interface]\nPrivateKey = ...\nAddress = 10.2.0.2/32\n\n[Peer]\nPublicKey = ...\nAllowedIPs = 0.0.0.0/0\nEndpoint = ...:51820",
++        (value) => {
++          setWgConf(value)
++          return true
++        },
++      )
++    }
++    if (id === "add-wg") return void addWireguard()
++    if (id.startsWith("wg-")) {
++      const [, indexText, action] = id.split("-")
++      const index = Number(indexText)
++      const item = wgProfiles()[index]
++      if (!item) return
++      if (action === "test") return void testWireguard(item)
++      if (action === "use") {
++        return void patch({ mode: "wireguard", activeMethod: "wireguard", activeWireguardIndex: index, probe: true })
++      }
++      if (action === "remove") {
++        return void patch({ wireguardProfiles: wgProfiles().filter((_, at) => at !== index) })
++      }
++    }
++    if (id === "ssh-target") {
++      return openInput("SSH target", sshTarget(), "user@host (e.g. ubuntu@129.151.10.5)", (value) => {
++        setSshTarget(value)
++        return true
++      })
++    }
++    if (id === "ssh-port") {
++      return openInput("SSH Port", sshPort(), "Port", (value) => {
++        setSshPort(value)
++        return true
++      })
++    }
++    if (id === "ssh-key") {
++      return openInput("SSH Key path", sshKey(), "Key path (optional)", (value) => {
++        setSshKey(value)
++        return true
++      })
++    }
++    if (id === "ssh-label") {
++      return openInput("SSH Label", sshLabel(), "Label (optional)", (value) => {
++        setSshLabel(value)
++        return true
++      })
++    }
++    if (id === "add-ssh") return void addSsh()
++    if (id.startsWith("ssh-")) {
++      const [, indexText, action] = id.split("-")
++      const index = Number(indexText)
++      const item = sshTunnels()[index]
++      if (!item) return
++      if (action === "test") return void testSsh(item)
++      if (action === "use") {
++        return void patch({ mode: "ssh-tunnel", activeMethod: "ssh-tunnel", activeSshIndex: index, probe: true })
++      }
++      if (action === "remove") {
++        return void patch({ sshTunnels: sshTunnels().filter((_, at) => at !== index) })
++      }
++    }
++    if (id === "toggle-worker-script") return setWorkerScriptOpen((open) => !open)
++    if (id === "copy-worker") return copyWorker()
++    if (id === "worker-url") {
++      return openInput("Cloudflare Worker URL", workerUrl(), "https://my-proxy.username.workers.dev", (value) => {
++        setWorkerUrl(value)
++        return true
++      })
++    }
++    if (id === "worker-label") {
++      return openInput("Worker Label", workerLabel(), "Label (optional)", (value) => {
++        setWorkerLabel(value)
++        return true
++      })
++    }
++    if (id === "worker-token") {
++      return openInput("Worker x-proxy-token", workerToken(), "x-proxy-token (opt)", (value) => {
++        setWorkerToken(value)
++        return true
++      })
++    }
++    if (id === "add-worker") return void addWorker()
++    if (id.startsWith("worker-")) {
++      const [, indexText, action] = id.split("-")
++      const index = Number(indexText)
++      const item = workers()[index]
++      if (!item) return
++      if (action === "test") return void testNode("cloudflare-worker", item)
++      if (action === "use") {
++        return void patch({
++          mode: "cloudflare-worker",
++          activeMethod: "cloudflare-worker",
++          activeWorkerIndex: index,
++          probe: true,
++        })
++      }
++      if (action === "remove") {
++        return void patch({ cloudflareWorkers: workers().filter((_, at) => at !== index) })
++      }
++    }
++    if (id === "warp-install") return void runWarp("install")
++    if (id === "warp-download") return fallbackDownload()
++    if (id === "warp-connect") return void runWarp("connect")
++    if (id === "warp-mode-proxy") return void runWarp("mode-proxy")
++    if (id === "warp-mode-warp") return void runWarp("mode-warp")
++    if (id === "warp-rotate") return void runWarp("rotate")
++    if (id === "warp-url") {
++      return openInput("Local WARP Proxy URL", String(cfg().warpProxyUrl ?? ""), "socks5h://127.0.0.1:40000", (value) => {
++        return patch({ warpProxyUrl: value })
++      })
++    }
++    if (id === "warp-rotate-mode") {
++      return openSelect(
++        "Rotation Strategy",
++        String(cfg().warpRotateMode ?? "tunnel"),
++        WARP_MODE_OPTIONS,
++        async (value) => patch({ warpRotateMode: value }),
++      )
++    }
++    if (id === "warp-chain" || id === "chain-via-warp") {
++      const next = !chainViaWarp()
++      return void patch({
++        chainProxiesViaWarp: next,
++        ...(next && proxies().some((item) => item.enabled) ? { activeMethod: "proxy-pool", probe: true } : {}),
++      })
++    }
++    if (id === "harvest") return void harvestProxies()
++    if (id === "test-all-proxies" || id === "quick-test-all") return void testAllProxies()
++    if (id === "clear-burnt") return void clearBurnt()
++    if (id === "auto-harvest") return void patch({ autoHarvestFreeProxies: !autoHarvest() })
++    if (id === "proxy-input") {
++      return openTextarea(
++        "Custom Proxies",
++        proxyDraft(),
++        uiMode() === "simple"
++          ? "host:port:user:pass\nsocks5://user:pass@proxy.example.com:1080  or  http://host:8080"
++          : "host:port:user:pass\nsocks5://127.0.0.1:1080  or  http://user:pass@proxy.example.com:8080",
++        (value) => {
++          setProxyDraft(value)
++          return true
++        },
++      )
++    }
++    if (id === "add-proxies") return void addProxies()
++    if (id.startsWith("proxy-")) {
++      const [, indexText, action] = id.split("-")
++      const index = Number(indexText)
++      const item = proxies()[index]
++      if (!item) return
++      if (action === "warp") return toggleProxyWarp(index)
++      if (action === "test") {
++        return void testNode("proxy-pool", item, !!(item.viaWarp ?? chainViaWarp()))
++      }
++      if (action === "use") {
++        return void patch({
++          enabled: true,
++          mode: mode() === "auto" ? "auto" : "proxy-pool",
++          activeMethod: "proxy-pool",
++          activeProxyIndex: index,
++          probe: true,
++        })
++      }
++      if (action === "remove") {
++        return void patch({ proxies: proxies().filter((_, at) => at !== index) })
++      }
++    }
++    if (id === "preset-proxies-first") return simplePreset("proxies-first")
++    if (id === "preset-warp-first") return simplePreset("warp-first")
++    if (id === "preset-chain-via-warp") return simplePreset("chain-via-warp")
++    if (id === "tor-socks") {
++      return openInput("SOCKS5 Port", String(torSocks()), "9150", async (value) => {
++        return patch({ torSocksPort: Number(value) || 9150 })
++      })
++    }
++    if (id === "tor-control") {
++      return openInput("Control Port", String(torControl()), "9151", async (value) => {
++        return patch({ torControlPort: Number(value) || 9151 })
++      })
++    }
++    if (id === "clear-log") return void clearHistory()
++  }
++
++  // --- keyboard layers -----------------------------------------------------
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    enabled: !overlay(),
++    priority: 2,
++    commands: [
++      { bind: "up", title: "Previous control", group: "Usage Shield", run: () => moveFocus(-1) },
++      { bind: "down", title: "Next control", group: "Usage Shield", run: () => moveFocus(1) },
++      { bind: "tab", title: "Next control", group: "Usage Shield", run: () => moveFocus(1) },
++      { bind: "shift+tab", title: "Previous control", group: "Usage Shield", run: () => moveFocus(-1) },
++      { bind: "return", title: "Activate control", group: "Usage Shield", run: () => activate(focusId()) },
++      { bind: "space", title: "Activate control", group: "Usage Shield", run: () => activate(focusId()) },
++      {
++        bind: "escape",
++        title: "Close",
++        group: "Usage Shield",
++        run: () => {
++          if (!saving()) dialog.clear()
++        },
++      },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    target: overlayInputRef,
++    enabled: overlay()?.kind === "input",
++    priority: 4,
++    commands: [
++      { bind: "return", title: "Save field", group: "Usage Shield", run: () => void submitOverlay() },
++      { bind: "escape", title: "Cancel field", group: "Usage Shield", run: closeOverlay },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    target: overlayTextareaRef,
++    enabled: overlay()?.kind === "textarea",
++    priority: 4,
++    commands: [
++      {
++        bind: "return",
++        title: "New line",
++        group: "Usage Shield",
++        run: () => {
++          const area = overlayTextareaRef()
++          if (!area || area.isDestroyed) return
++          area.newLine()
++        },
++      },
++      {
++        bind: "shift+return",
++        title: "New line",
++        group: "Usage Shield",
++        run: () => {
++          const area = overlayTextareaRef()
++          if (!area || area.isDestroyed) return
++          area.newLine()
++        },
++      },
++      { bind: "ctrl+s", title: "Save field", group: "Usage Shield", run: () => void submitOverlay() },
++      { bind: "escape", title: "Cancel field", group: "Usage Shield", run: closeOverlay },
++    ],
++  }))
++
++  Keymap.createLayer(() => ({
++    mode: "modal",
++    enabled: overlay()?.kind === "select",
++    priority: 4,
++    commands: [
++      {
++        bind: "up",
++        title: "Previous option",
++        group: "Usage Shield",
++        run: () => {
++          const current = overlay()
++          if (current?.kind !== "select") return
++          setOverlayIndex((index) => (index + current.options.length - 1) % current.options.length)
++        },
++      },
++      {
++        bind: "down",
++        title: "Next option",
++        group: "Usage Shield",
++        run: () => {
++          const current = overlay()
++          if (current?.kind !== "select") return
++          setOverlayIndex((index) => (index + 1) % current.options.length)
++        },
++      },
++      { bind: "return", title: "Choose option", group: "Usage Shield", run: () => void submitOverlay() },
++      { bind: "escape", title: "Back", group: "Usage Shield", run: closeOverlay },
++    ],
++  }))
++
++  // --- render helpers ------------------------------------------------------
++
++  const FocusRow = (p: { id: string; onPress: () => void; children: JSX.Element }) => (
++    <box
++      id={`shield-${p.id}`}
++      flexDirection="row"
++      onMouseUp={() => {
++        if (overlay()) return
++        setFocusId(p.id)
++        p.onPress()
++      }}
++    >
++      <text fg={isFocused(p.id) ? theme.text.base : theme.text.muted}>{isFocused(p.id) ? "▌" : " "}</text>
++      {p.children}
++    </box>
++  )
++
++  const labelFg = (id: string, primary = false) =>
++    isDisabled(id) ? theme.text.muted : isFocused(id) || primary ? theme.text.base : theme.text.muted
++
++  const Btn = (p: { id: string; label: string | (() => string); onPress: () => void; primary?: boolean }) => (
++    <FocusRow id={p.id} onPress={p.onPress}>
++      <text fg={labelFg(p.id, p.primary)}>[{typeof p.label === "function" ? p.label() : p.label}]</text>
++    </FocusRow>
++  )
++
++  const Check = (p: { id: string; checked: boolean; label: string; sub?: string; onToggle: () => void }) => (
++    <FocusRow id={p.id} onPress={p.onToggle}>
++      <box flexDirection="column">
++        <text fg={labelFg(p.id, true)}>
++          {p.checked ? "[x]" : "[ ]"} {p.label}
++        </text>
++        <Show when={p.sub}>
++          <text fg={theme.text.muted} wrapMode="word">
++            {"    "}
++            {p.sub}
++          </text>
++        </Show>
++      </box>
++    </FocusRow>
++  )
++
++  const Field = (p: { id: string; label: string; value?: string; placeholder?: string; onPress: () => void }) => (
++    <FocusRow id={p.id} onPress={p.onPress}>
++      <box flexDirection="row" gap={1}>
++        <text fg={theme.text.muted}>{p.label}:</text>
++        <text fg={p.value ? theme.text.base : theme.text.muted}>{p.value || p.placeholder || "(empty)"}</text>
++        <text fg={theme.text.muted}>✎</text>
++      </box>
++    </FocusRow>
++  )
++
++  const Section = (p: { title: string; sub?: string; children?: JSX.Element }) => (
++    <box flexDirection="column" marginTop={1}>
++      <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
++        {p.title}
++      </text>
++      <Show when={p.sub}>
++        <text fg={theme.text.muted} wrapMode="word">
++          {p.sub}
++        </text>
++      </Show>
++      {p.children}
++    </box>
++  )
++
++  const Card = (p: {
++    id: string
++    title: string
++    badge: string
++    desc: string
++    selected: boolean
++    onPress: () => void
++  }) => (
++    <box
++      id={`shield-${p.id}`}
++      flexDirection="column"
++      marginTop={0}
++      backgroundColor={isFocused(p.id) ? theme.background.raised.high : undefined}
++      onMouseUp={() => {
++        if (overlay()) return
++        setFocusId(p.id)
++        p.onPress()
++      }}
++    >
++      <box flexDirection="row" gap={1}>
++        <text fg={isDisabled(p.id) ? theme.text.muted : theme.text.base}>
++          {isFocused(p.id) ? "▌" : " "}
++          {p.selected ? "●" : "○"} {p.title}
++        </text>
++        <text fg={p.selected ? theme.text.feedback.success.base : theme.text.muted}>[{p.badge}]</text>
++      </box>
++      <text fg={theme.text.muted} wrapMode="word">
++        {"    "}
++        {p.desc}
++      </text>
++    </box>
++  )
++
++  // --- screen sections -----------------------------------------------------
++
++  const NodeActions = (p: { idPrefix: string; index: number; item: { id?: string }; usePress: () => void; removePress: () => void; testPress: () => void; extra?: JSX.Element }) => (
++    <box flexDirection="row" gap={1} flexWrap="wrap">
++      {p.extra}
++      <Btn
++        id={`${p.idPrefix}-${p.index}-test`}
++        label={() => (testingId() === p.item.id ? "Testing…" : "Test")}
++        onPress={p.testPress}
++      />
++      <Btn id={`${p.idPrefix}-${p.index}-use`} label="Use" onPress={p.usePress} />
++      <Btn id={`${p.idPrefix}-${p.index}-remove`} label="Remove" onPress={p.removePress} />
++    </box>
++  )
++
++  const renderSimpleProxies = () => {
++    const custom = () =>
++      proxies()
++        .map((item, index) => ({ item, index }))
++        .filter((entry) => entry.item.source !== "auto-free")
++    return (
++      <Show when={custom().length > 0}>
++        <box flexDirection="column" marginTop={1}>
++          <For each={custom()}>
++            {(entry) => {
++              const item = entry.item
++              const index = entry.index
++              const active = () => activeMethod() === "proxy-pool" && Number(cfg().activeProxyIndex ?? 0) === index
++              const viaWarp = () => !!(item.viaWarp ?? chainViaWarp())
++              const title = String(item.label || proxyEndpoint(String(item.url ?? "")))
++              return (
++                <box flexDirection="column" marginTop={0}>
++                  <text fg={theme.text.base} wrapMode="word">
++                    ● {title} {active() ? "[Active]" : ""} {viaWarp() ? "[via WARP]" : ""}{" "}
++                    {item.country ? `[${item.country}]` : ""}
++                    {typeof item.lastLatencyMs === "number" ? ` [${item.lastLatencyMs}ms]` : ""}
++                  </text>
++                  <text fg={theme.text.muted} wrapMode="word">
++                    {"  "}
++                    {item.lastIp ? `Exit IP ${item.lastIp}` : "Ready to test"}
++                    {item.lastColo ? ` · ${item.lastColo}` : ""}
++                    {item.lastError ? ` · Error: ${item.lastError}` : ""}
++                  </text>
++                  <NodeActions
++                    idPrefix="proxy"
++                    index={index}
++                    item={item}
++                    testPress={() => void testNode("proxy-pool", item, viaWarp())}
++                    usePress={() =>
++                      void patch({
++                        enabled: true,
++                        mode: "auto",
++                        activeMethod: "proxy-pool",
++                        activeProxyIndex: index,
++                        probe: true,
++                      })
++                    }
++                    removePress={() => void patch({ proxies: proxies().filter((_, at) => at !== index) })}
++                    extra={
++                      <Btn
++                        id={`proxy-${index}-warp`}
++                        label={() => (viaWarp() ? "WARP: On" : "WARP: Off")}
++                        onPress={() => toggleProxyWarp(index)}
++                      />
++                    }
++                  />
++                </box>
++              )
++            }}
++          </For>
++        </box>
++      </Show>
++    )
++  }
++
++  const renderSimple = () => (
++    <box flexDirection="column">
++      <box backgroundColor={theme.background.raised.high} paddingLeft={1} paddingRight={1}>
++        <text fg={theme.text.base} wrapMode="word">
++          <span style={{ bold: true }}>Zero setup needed:</span> Leave this on <span style={{ bold: true }}>Automatic</span>.
++          When Arcode reaches a free usage limit, arcode resets your limit and picks up right where your chat stopped.
++          Freebuff stays on one steady connection automatically so your account never gets flagged.
++        </text>
++      </box>
++      <Show when={enabled() && (activeMethod() === "cloudflare-warp" || mode() === "cloudflare-warp")}>
++        <box marginTop={1} flexDirection="row" flexWrap="wrap" gap={1}>
++          <Show
++            when={caps().warpInstalled}
++            fallback={
++              <Btn
++                id="warp-quick"
++                primary
++                label={() => (installing() ? "Installing WARP…" : "One-Click Install WARP")}
++                onPress={() => void runWarp("install")}
++              />
++            }
++          >
++            <Show when={!caps().warpConnected}>
++              <Btn id="warp-quick" primary label="Connect WARP Now" onPress={() => void runWarp("connect")} />
++            </Show>
++          </Show>
++        </box>
++      </Show>
++      <Show when={enabled() && ["wireguard", "ssh-tunnel", "cloudflare-worker"].includes(activeMethod())}>
++        <box marginTop={1} flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++          <text fg={theme.text.base} wrapMode="word">
++            Using custom Advanced setup: <span style={{ bold: true }}>{methodFull(activeMethod())}</span>.
++          </text>
++          <Btn id="manage-advanced" label="Manage in Advanced →" onPress={() => setUi("advanced")} />
++        </box>
++      </Show>
++      <Section title="Shield Mode" sub="Most people never need to change this from Automatic">
++        <For each={simpleModes()}>
++          {(item) => (
++            <Card id={`mode-${item.id}`} title={item.title} badge={item.badge} desc={item.desc} selected={item.selected} onPress={item.onSelect} />
++          )}
++        </For>
++      </Section>
++      <Section
++        title="Custom Proxies + Cloudflare WARP"
++        sub="Use your own HTTP, HTTPS, SOCKS5, or SOCKS4 proxies alongside WARP failover — or tunnel your custom proxies directly through WARP (You → WARP → Custom Proxy)"
++      >
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <Show when={proxies().length > 0}>
++            <Btn id="quick-test-all" label={() => `Test All (${proxies().length})`} onPress={() => void testAllProxies()} />
++          </Show>
++        </box>
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <Btn
++            id="preset-proxies-first"
++            primary={!chainViaWarp() && failoverOrder().indexOf("proxy-pool") < failoverOrder().indexOf("cloudflare-warp")}
++            label="Proxies First + WARP Backup"
++            onPress={() => simplePreset("proxies-first")}
++          />
++          <Btn
++            id="preset-warp-first"
++            primary={!chainViaWarp() && failoverOrder().indexOf("cloudflare-warp") < failoverOrder().indexOf("proxy-pool")}
++            label="WARP First + Custom Proxy Backup"
++            onPress={() => simplePreset("warp-first")}
++          />
++          <Btn
++            id="preset-chain-via-warp"
++            primary={chainViaWarp()}
++            label="Tunnel Proxies Through WARP (WARP → Proxy)"
++            onPress={() => simplePreset("chain-via-warp")}
++          />
++        </box>
++        <Field
++          id="proxy-input"
++          label="Custom Proxies"
++          value={proxyDraft()}
++          placeholder="host:port:user:pass / socks5://user:pass@proxy.example.com:1080  or  http://host:8080"
++          onPress={() => activate("proxy-input")}
++        />
++        <box flexDirection="row" gap={1}>
++          <Btn id="add-proxies" primary label="Add Proxies" onPress={() => void addProxies()} />
++        </box>
++        {renderSimpleProxies()}
++      </Section>
++      <Section title="Automatic Behaviour" sub="Keep both checked for hands-free usage resets">
++        <Check
++          id="simple-auto-rotate"
++          checked={autoRotate()}
++          label="Reset Arcode usage limits automatically"
++          onToggle={() => void patch({ autoRotateOnLimit: !autoRotate() })}
++        />
++        <Check
++          id="simple-auto-resume"
++          checked={autoResume()}
++          label="Continue my chat automatically after resetting"
++          onToggle={() => void patch({ autoResumeOnRotate: !autoResume() })}
++        />
++      </Section>
++      <box marginTop={1} flexDirection="row">
++        <Btn
++          id="show-advanced"
++          label="Show Advanced Technical Settings (VPN, SSH, Cloudflare Workers, Proxies & Logs) →"
++          onPress={() => setUi("advanced")}
++        />
++      </box>
++    </box>
++  )
++
++  const renderWorkers = () => (
++    <Section
++      title="Cloudflare Worker Edge Proxies"
++      sub="Each Worker URL forwards requests across Cloudflare's edge network with SSE streaming"
++    >
++      <box flexDirection="row" gap={1} flexWrap="wrap">
++        <Btn
++          id="toggle-worker-script"
++          label={() => (workerScriptOpen() ? "Hide worker.js" : "Deploy Worker Script")}
++          onPress={() => setWorkerScriptOpen((open) => !open)}
++        />
++      </box>
++      <Show when={workerScriptOpen()}>
++        <box flexDirection="column" backgroundColor={theme.background.raised.high} paddingLeft={1} paddingRight={1}>
++          <box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++            <text fg={theme.text.muted}>Paste into Cloudflare Workers & Pages → Create Worker</text>
++            <Btn id="copy-worker" label={() => (copied() ? "Copied ✓" : "Copy worker.js")} onPress={copyWorker} />
++          </box>
++          <text fg={theme.text.base} wrapMode="word">
++            {String(caps().workerTemplate ?? WORKER_TEMPLATE)}
++          </text>
++        </box>
++      </Show>
++      <Field
++        id="worker-url"
++        label="Worker URL"
++        value={workerUrl()}
++        placeholder="https://my-proxy.username.workers.dev"
++        onPress={() => activate("worker-url")}
++      />
++      <Field
++        id="worker-label"
++        label="Label"
++        value={workerLabel()}
++        placeholder="Label (optional)"
++        onPress={() => activate("worker-label")}
++      />
++      <Field
++        id="worker-token"
++        label="Token"
++        value={workerToken()}
++        placeholder="x-proxy-token (opt)"
++        onPress={() => activate("worker-token")}
++      />
++      <box flexDirection="row" gap={1}>
++        <Btn id="add-worker" primary label="Add Worker" onPress={() => void addWorker()} />
++      </box>
++      <Show
++        when={workers().length > 0}
++        fallback={
++          <text fg={theme.text.muted} wrapMode="word">
++            No Cloudflare Workers added yet. Add one above or click “Deploy Worker Script” to create a free edge relay in 60s.
++          </text>
++        }
++      >
++        <For each={workers()}>
++          {(item, index) => {
++            const active = () =>
++              activeMethod() === "cloudflare-worker" && Number(cfg().activeWorkerIndex ?? 0) === index()
++            return (
++              <box flexDirection="column">
++                <text fg={theme.text.base} wrapMode="word">
++                  ● {String(item.label || item.url || "Worker")} {active() ? "[Active]" : ""}{" "}
++                  {item.lastColo ? `[${item.lastColo}]` : ""}
++                  {typeof item.lastLatencyMs === "number" ? ` [${item.lastLatencyMs}ms]` : ""}
++                </text>
++                <text fg={theme.text.muted} wrapMode="word">
++                  {"  "}
++                  {String(item.url ?? "")}
++                  {item.lastIp ? ` · IP ${item.lastIp}` : ""}
++                  {item.lastError ? ` · Error: ${item.lastError}` : ""}
++                </text>
++                <NodeActions
++                  idPrefix="worker"
++                  index={index()}
++                  item={item}
++                  testPress={() => void testNode("cloudflare-worker", item)}
++                  usePress={() =>
++                    void patch({
++                      mode: "cloudflare-worker",
++                      activeMethod: "cloudflare-worker",
++                      activeWorkerIndex: index(),
++                      probe: true,
++                    })
++                  }
++                  removePress={() => void patch({ cloudflareWorkers: workers().filter((_, at) => at !== index()) })}
++                />
++              </box>
++            )
++          }}
++        </For>
++      </Show>
++    </Section>
++  )
++
++  const renderWarp = () => (
++    <Section
++      title="Cloudflare WARP"
++      sub={
++        caps().warpInstalled
++          ? `Detected (${caps().warpStatusText ?? "ready"})`
++          : "warp-cli.exe not found — install Cloudflare WARP or use Workers above"
++      }
++    >
++      <text fg={caps().warpInstalled ? theme.text.feedback.success.base : theme.text.feedback.warning.base}>
++        {caps().warpInstalled ? `[Installed]` : `[Missing]`}
++      </text>
++      <Show when={!caps().warpInstalled}>
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <Btn
++            id="warp-install"
++            primary
++            label={() => (installing() ? "Downloading & Installing…" : "Download & Install WARP")}
++            onPress={() => void runWarp("install")}
++          />
++          <Btn id="warp-download" label="Browser Download" onPress={fallbackDownload} />
++        </box>
++      </Show>
++      <box flexDirection="row" gap={1} flexWrap="wrap">
++        <Btn id="warp-connect" label="Connect WARP" onPress={() => void runWarp("connect")} />
++        <Btn id="warp-mode-proxy" label="Enable Proxy Mode (:40000)" onPress={() => void runWarp("mode-proxy")} />
++        <Btn id="warp-mode-warp" label="Full Tunnel Mode" onPress={() => void runWarp("mode-warp")} />
++        <Btn id="warp-rotate" primary label="Rotate WARP IP" onPress={() => void runWarp("rotate")} />
++      </box>
++      <Field
++        id="warp-url"
++        label="Local WARP Proxy URL"
++        value={String(cfg().warpProxyUrl ?? "")}
++        placeholder="socks5h://127.0.0.1:40000"
++        onPress={() => activate("warp-url")}
++      />
++      <Field
++        id="warp-rotate-mode"
++        label="Rotation Strategy"
++        value={WARP_MODE_OPTIONS.find((option) => option.value === String(cfg().warpRotateMode ?? "tunnel"))?.label ?? String(cfg().warpRotateMode ?? "tunnel")}
++        onPress={() => activate("warp-rotate-mode")}
++      />
++      <Check
++        id="warp-chain"
++        checked={chainViaWarp()}
++        label="Tunnel Custom Proxies Through WARP (Double-Hop: You → WARP → Custom Proxy)"
++        sub="Hides your home IP from custom proxy providers while exiting from your custom proxy's IP"
++        onToggle={() => activate("warp-chain")}
++      />
++    </Section>
++  )
++
++  const renderAdvancedOverview = () => (
++    <box flexDirection="column">
++      <Section
++        title="Routing Mode"
++        sub="Select a fixed egress backend or use Auto Failover across all available methods"
++      >
++        <For each={MODES}>
++          {(item) => (
++            <Card
++              id={`mode-${item.id}`}
++              title={methodFull(item.id)}
++              badge={modeBadge(item.id)}
++              desc={item.desc}
++              selected={mode() === item.id}
++              onPress={() =>
++                void patch({ mode: item.id, ...(item.id === "auto" ? {} : { activeMethod: item.id }), probe: true })
++              }
++            />
++          )}
++        </For>
++      </Section>
++      <Section title="Auto-Failover Priority" sub="Order tried when a message limit triggers rotation">
++        <For each={failoverOrder()}>
++          {(method, index) => (
++            <box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++              <text fg={theme.text.base}>
++                {index() + 1}. {methodFull(method)}
++              </text>
++              <text fg={theme.text.muted}>[{modeBadge(method)}]</text>
++              <Btn id={`fail-${index()}-up`} label="↑" onPress={() => moveFailover(index(), -1)} />
++              <Btn id={`fail-${index()}-down`} label="↓" onPress={() => moveFailover(index(), 1)} />
++            </box>
++          )}
++        </For>
++      </Section>
++      <Section title="Target Scope & Guards" sub="Which hosts ride the egress route">
++        <Field
++          id="proactive-rotate"
++          label="Proactive IP Rotation"
++          value={PROACTIVE_OPTIONS.find((option) => Number(option.value) === proactive())?.label ?? "Off (rotate on message/rate limit only)"}
++          onPress={() => activate("proactive-rotate")}
++        />
++        <Field
++          id="target-scope"
++          label="Target Host Scope"
++          value={TARGET_OPTIONS.find((option) => option.value === targetScope())?.label ?? targetScope()}
++          onPress={() => activate("target-scope")}
++        />
++        <Show when={targetScope() === "custom"}>
++          <Field
++            id="custom-host-input"
++            label="Custom Host"
++            value={hostDraft()}
++            placeholder="api.example.com"
++            onPress={() => activate("custom-host-input")}
++          />
++          <box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++            <Btn id="add-host" primary label="Add Host" onPress={addHost} />
++            <For each={customHosts()}>
++              {(host, index) => (
++                <Btn id={`host-${index()}-remove`} label={`${host} ×`} onPress={() => void patch({ customHosts: customHosts().filter((item) => item !== host) })} />
++              )}
++            </For>
++          </box>
++        </Show>
++        <box flexDirection="row" gap={2} flexWrap="wrap">
++          <Field
++            id="max-rotations"
++            label="Max Rotations / Hour"
++            value={String(maxRotations())}
++            onPress={() => activate("max-rotations")}
++          />
++          <Field
++            id="cooldown-sec"
++            label="Auto Cooldown (sec)"
++            value={String(cooldownSec())}
++            onPress={() => activate("cooldown-sec")}
++          />
++        </box>
++      </Section>
++    </box>
++  )
++
++  const renderWireguard = () => (
++    <box flexDirection="column">
++      <Section
++        title="WireGuard VPN Tunnels (App-Scoped)"
++        sub="Import `.conf` files (e.g. Proton VPN Free → Downloads → WireGuard → GNU/Linux). Runs in userspace via bundled `wireproxy` so only arcode traffic uses the VPN and each rotation hops to the next region IP."
++      >
++        <box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++          <Btn id="wg-import" primary label="Import .conf Files" onPress={() => activate("wg-import")} />
++          <text fg={caps().wireguardBundled ? theme.text.feedback.success.base : theme.text.muted}>
++            [{caps().wireguardBundled ? "wireproxy Ready" : "wireproxy Missing"}]
++          </text>
++        </box>
++        <Field
++          id="wg-label"
++          label="Region label"
++          value={wgLabel()}
++          placeholder="Region label (e.g. Proton NL-Free #1)"
++          onPress={() => activate("wg-label")}
++        />
++        <Field
++          id="wg-conf"
++          label="WireGuard config"
++          value={wgConf() ? `${wgConf().split(/\r?\n/)[0] ?? ""} (${formatCount(wgConf().length)} chars)` : ""}
++          placeholder="Paste WireGuard .conf ([Interface] + [Peer])"
++          onPress={() => activate("wg-conf")}
++        />
++        <box flexDirection="row" gap={1}>
++          <Btn id="add-wg" primary label="Add Tunnel" onPress={() => void addWireguard()} />
++        </box>
++        <Show
++          when={wgProfiles().length > 0}
++          fallback={
++            <text fg={theme.text.muted} wrapMode="word">
++              No WireGuard `.conf` profiles added yet. Download 2–5 free WireGuard configs (e.g. US, NL, JP, RO, PL from
++              Proton VPN Free) and click “Import .conf Files” above to rotate guaranteed clean VPN IPs.
++            </text>
++          }
++        >
++          <For each={wgProfiles()}>
++            {(item, index) => {
++              const active = () => activeMethod() === "wireguard" && Number(cfg().activeWireguardIndex ?? 0) === index()
++              return (
++                <box flexDirection="column">
++                  <text fg={theme.text.base} wrapMode="word">
++                    ● {String(item.label ?? "WireGuard")} {active() ? "[Active]" : ""}{" "}
++                    {item.lastCountry ? `[${item.lastCountry}]` : ""}
++                    {typeof item.lastLatencyMs === "number" ? ` [${item.lastLatencyMs}ms]` : ""}
++                  </text>
++                  <text fg={theme.text.muted} wrapMode="word">
++                    {"  "}
++                    {item.endpoint ? `Endpoint ${item.endpoint}` : "WireGuard"} · 127.0.0.1:{item.socksPort ?? 0}
++                    {item.lastIp ? ` · Exit IP ${item.lastIp}` : ""}
++                    {item.lastError ? ` · Error: ${item.lastError}` : ""}
++                  </text>
++                  <NodeActions
++                    idPrefix="wg"
++                    index={index()}
++                    item={item}
++                    testPress={() => void testWireguard(item)}
++                    usePress={() =>
++                      void patch({
++                        mode: "wireguard",
++                        activeMethod: "wireguard",
++                        activeWireguardIndex: index(),
++                        probe: true,
++                      })
++                    }
++                    removePress={() => void patch({ wireguardProfiles: wgProfiles().filter((_, at) => at !== index()) })}
++                  />
++                </box>
++              )
++            }}
++          </For>
++        </Show>
++      </Section>
++      <Section
++        title="SSH Dynamic SOCKS5 Tunnels (Built-in OpenSSH)"
++        sub="Route through any SSH host or free-tier cloud VM (e.g. Oracle Always Free, AWS/GCP, or VPS) using built-in `ssh -D`. Key-based auth only; app-scoped so system traffic stays untouched."
++      >
++        <text fg={caps().sshInstalled ? theme.text.feedback.success.base : theme.text.muted}>
++          [{caps().sshInstalled ? "OpenSSH Ready" : "ssh Missing"}]
++        </text>
++        <box flexDirection="row" gap={2} flexWrap="wrap">
++          <Field
++            id="ssh-target"
++            label="Target"
++            value={sshTarget()}
++            placeholder="user@host (e.g. ubuntu@129.151.10.5)"
++            onPress={() => activate("ssh-target")}
++          />
++          <Field id="ssh-port" label="Port" value={sshPort()} placeholder="Port" onPress={() => activate("ssh-port")} />
++        </box>
++        <box flexDirection="row" gap={2} flexWrap="wrap">
++          <Field
++            id="ssh-key"
++            label="Key"
++            value={sshKey()}
++            placeholder="Key path (optional)"
++            onPress={() => activate("ssh-key")}
++          />
++          <Field
++            id="ssh-label"
++            label="Label"
++            value={sshLabel()}
++            placeholder="Label (optional)"
++            onPress={() => activate("ssh-label")}
++          />
++        </box>
++        <box flexDirection="row" gap={1}>
++          <Btn id="add-ssh" primary label="Add SSH" onPress={() => void addSsh()} />
++        </box>
++        <Show
++          when={sshTunnels().length > 0}
++          fallback={
++            <text fg={theme.text.muted} wrapMode="word">
++              No SSH tunnels added yet. Add 1–4 SSH hosts with key auth (e.g. Oracle Cloud Always Free VMs) to rotate
++              dedicated, unshared IPs via built-in OpenSSH.
++            </text>
++          }
++        >
++          <For each={sshTunnels()}>
++            {(item, index) => {
++              const active = () => activeMethod() === "ssh-tunnel" && Number(cfg().activeSshIndex ?? 0) === index()
++              return (
++                <box flexDirection="column">
++                  <text fg={theme.text.base} wrapMode="word">
++                    ● {String(item.label ?? "SSH")} {active() ? "[Active]" : ""}{" "}
++                    {item.lastCountry ? `[${item.lastCountry}]` : ""}
++                    {typeof item.lastLatencyMs === "number" ? ` [${item.lastLatencyMs}ms]` : ""}
++                  </text>
++                  <text fg={theme.text.muted} wrapMode="word">
++                    {"  "}
++                    {item.username}@{item.host}:{item.port} · 127.0.0.1:{item.socksPort ?? 0}
++                    {item.lastIp ? ` · Exit IP ${item.lastIp}` : ""}
++                    {item.lastError ? ` · Error: ${item.lastError}` : ""}
++                  </text>
++                  <NodeActions
++                    idPrefix="ssh"
++                    index={index()}
++                    item={item}
++                    testPress={() => void testSsh(item)}
++                    usePress={() =>
++                      void patch({
++                        mode: "ssh-tunnel",
++                        activeMethod: "ssh-tunnel",
++                        activeSshIndex: index(),
++                        probe: true,
++                      })
++                    }
++                    removePress={() => void patch({ sshTunnels: sshTunnels().filter((_, at) => at !== index()) })}
++                  />
++                </box>
++              )
++            }}
++          </For>
++        </Show>
++      </Section>
++    </box>
++  )
++
++  const renderCloudflare = () => (
++    <box flexDirection="column">
++      {renderWorkers()}
++      {renderWarp()}
++    </box>
++  )
++
++  const renderProxies = () => (
++    <box flexDirection="column">
++      <Section
++        title="HTTP / HTTPS / SOCKS5 Proxy Pool"
++        sub="Auto-fetches verified free proxies or paste your own (http://, https://, socks5://user:pass@host:port)"
++      >
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <Btn
++            id="harvest"
++            primary
++            label={() => (harvesting() ? "Fetching Free Proxies…" : "Fetch Free Proxies")}
++            onPress={() => void harvestProxies()}
++          />
++          <Btn id="test-all-proxies" label="Test All" onPress={() => void testAllProxies()} />
++          <Btn
++            id="clear-burnt"
++            label={() => `Clear Burnt (${Array.isArray(st().burntIps) ? st().burntIps!.length : 0})`}
++            onPress={() => void clearBurnt()}
++          />
++        </box>
++        <Check
++          id="chain-via-warp"
++          checked={chainViaWarp()}
++          label="Tunnel Custom Proxies Through Cloudflare WARP (WARP → Custom Proxy)"
++          sub="First hop enters local Cloudflare WARP (:40000), second hop exits your HTTP / HTTPS / SOCKS5 / SOCKS4 proxy"
++          onToggle={() => activate("chain-via-warp")}
++        />
++        <Check
++          id="auto-harvest"
++          checked={autoHarvest()}
++          label="Auto-harvest free proxies"
++          sub="Automatically fetch and verify fresh public proxies when the pool is empty or exhausted"
++          onToggle={() => void patch({ autoHarvestFreeProxies: !autoHarvest() })}
++        />
++        <Field
++          id="proxy-input"
++          label="Custom Proxies"
++          value={proxyDraft()}
++          placeholder="host:port:user:pass / socks5://127.0.0.1:1080  or  http://user:pass@proxy.example.com:8080"
++          onPress={() => activate("proxy-input")}
++        />
++        <box flexDirection="row" gap={1}>
++          <Btn id="add-proxies" primary label="Add Proxies" onPress={() => void addProxies()} />
++        </box>
++        <Show
++          when={proxies().length > 0}
++          fallback={
++            <text fg={theme.text.muted} wrapMode="word">
++              Proxy pool is empty. Paste HTTP, HTTPS, SOCKS5, or SOCKS4 proxies above to rotate through them (with
++              optional WARP chaining).
++            </text>
++          }
++        >
++          <For each={proxies()}>
++            {(item, index) => {
++              const active = () => activeMethod() === "proxy-pool" && Number(cfg().activeProxyIndex ?? 0) === index()
++              const viaWarp = () => !!(item.viaWarp ?? chainViaWarp())
++              const title = String(item.label || proxyEndpoint(String(item.url ?? "")))
++              return (
++                <box flexDirection="column">
++                  <text fg={theme.text.base} wrapMode="word">
++                    ● {title} {active() ? "[Active]" : ""} {viaWarp() ? "[via WARP]" : ""}{" "}
++                    {item.source === "auto-free" ? "[Auto-Free]" : ""} {item.country ? `[${item.country}]` : ""}
++                    {typeof item.lastLatencyMs === "number" ? ` [${item.lastLatencyMs}ms]` : ""}
++                  </text>
++                  <text fg={theme.text.muted} wrapMode="word">
++                    {"  "}
++                    {item.lastIp ? `Exit IP ${item.lastIp}` : "Untested"}
++                    {item.lastColo ? ` · ${item.lastColo}` : ""}
++                    {item.lastError ? ` · Error: ${item.lastError}` : ""}
++                  </text>
++                  <NodeActions
++                    idPrefix="proxy"
++                    index={index()}
++                    item={item}
++                    testPress={() => void testNode("proxy-pool", item, viaWarp())}
++                    usePress={() =>
++                      void patch({
++                        enabled: true,
++                        mode: mode() === "auto" ? "auto" : "proxy-pool",
++                        activeMethod: "proxy-pool",
++                        activeProxyIndex: index(),
++                        probe: true,
++                      })
++                    }
++                    removePress={() => void patch({ proxies: proxies().filter((_, at) => at !== index()) })}
++                    extra={
++                      <Btn
++                        id={`proxy-${index()}-warp`}
++                        label={() => (viaWarp() ? "WARP: On" : "WARP: Off")}
++                        onPress={() => toggleProxyWarp(index())}
++                      />
++                    }
++                  />
++                </box>
++              )
++            }}
++          </For>
++        </Show>
++      </Section>
++      <Section
++        title="Tor SOCKS5 Circuit (Stream-Isolated)"
++        sub="Races 4 isolated Tor circuits in parallel via IsolateSOCKSAuth for instant fresh exits (bundled Tor :9150 / :9050)"
++      >
++        <text fg={caps().torPortOpen ? theme.text.feedback.success.base : theme.text.muted}>
++          [{caps().torPortOpen ? `Listening :${caps().activeTorPort}` : caps().torBundled ? "Bundled" : "Offline"}]
++        </text>
++        <box flexDirection="row" gap={2} flexWrap="wrap">
++          <Field id="tor-socks" label="SOCKS5 Port" value={String(torSocks())} onPress={() => activate("tor-socks")} />
++          <Field
++            id="tor-control"
++            label="Control Port"
++            value={String(torControl())}
++            onPress={() => activate("tor-control")}
++          />
++        </box>
++        <box flexDirection="row" gap={1}>
++          <Btn id="tor-newnym" primary label="New Tor Identity (NEWNYM)" onPress={() => void rotate("tor")} />
++        </box>
++      </Section>
++    </box>
++  )
++
++  const renderActivity = () => (
++    <Section
++      title="Rotation & Limit Detection Log"
++      sub="Live history of message-limit detections, failover hops, and IP transitions"
++    >
++      <box flexDirection="row" gap={1}>
++        <Btn id="clear-log" label="Clear Log" onPress={() => void clearHistory()} />
++      </box>
++      <Show
++        when={history().length > 0}
++        fallback={
++          <text fg={theme.text.muted} wrapMode="word">
++            No rotations recorded yet. Rotations trigger automatically on message/rate limits or when you click
++            Rotate IP Now.
++          </text>
++        }
++      >
++        <For each={history()}>
++          {(entry) => (
++            <box flexDirection="column">
++              <text fg={theme.text.base} wrapMode="word">
++                [{methodShort(entry.method)}] {String(entry.reason ?? "")} ·{" "}
++                {entry.at ? new Date(entry.at).toLocaleTimeString() : ""} · {entry.latencyMs ?? 0}ms
++              </text>
++              <text fg={entry.ok === false ? theme.text.feedback.error.base : theme.text.feedback.success.base} wrapMode="word">
++                {entry.fromIp ?? "?"} → {entry.toIp ?? "?"}
++                {entry.colo ? ` (${entry.colo})` : ""}
++              </text>
++              <Show when={entry.detail}>
++                <text fg={theme.text.muted} wrapMode="word">
++                  {String(entry.detail)}
++                </text>
++              </Show>
++            </box>
++          )}
++        </For>
++      </Show>
++    </Section>
++  )
++
++  const renderAdvanced = () => (
++    <box flexDirection="column">
++      <box flexDirection="row" gap={1} flexWrap="wrap">
++        <For
++          each={[
++            { id: "overview" as TabId, label: "Overview & Chain" },
++            { id: "wireguard" as TabId, label: `VPN & SSH (${wgProfiles().length + sshTunnels().length})` },
++            { id: "cloudflare" as TabId, label: `Cloudflare Proxy (${workers().length})` },
++            { id: "proxies" as TabId, label: `Proxy Pool & Tor (${proxies().length})` },
++            { id: "activity" as TabId, label: `Activity Log (${history().length})` },
++          ]}
++        >
++          {(item) => {
++            const id = `tab-${item.id}`
++            const active = () => tab() === item.id
++            return (
++              <box
++                id={`shield-${id}`}
++                onMouseUp={() => {
++                  if (overlay()) return
++                  setFocusId(id)
++                  setTabAndFocus(item.id)
++                }}
++              >
++                <text
++                  fg={isFocused(id) || active() ? theme.text.base : theme.text.muted}
++                  attributes={active() ? TextAttributes.BOLD : undefined}
++                >
++                  {isFocused(id) ? "▌" : " "}
++                  {active() ? `[${item.label}]` : item.label}
++                </text>
++              </box>
++            )
++          }}
++        </For>
++      </box>
++      <Show when={tab() === "overview"}>{renderAdvancedOverview()}</Show>
++      <Show when={tab() === "wireguard"}>{renderWireguard()}</Show>
++      <Show when={tab() === "cloudflare"}>{renderCloudflare()}</Show>
++      <Show when={tab() === "proxies"}>{renderProxies()}</Show>
++      <Show when={tab() === "activity"}>{renderActivity()}</Show>
++    </box>
++  )
++
++  const renderOverlay = () => {
++    const current = overlay()
++    if (!current) return null
++    return (
++      <box flexDirection="column" gap={1}>
++        <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
++          {current.title}
++        </text>
++        <Show when={errorDetail()}>
++          <text fg={theme.text.feedback.error.base} wrapMode="word">
++            {errorDetail()}
++          </text>
++        </Show>
++        <Show when={current.kind === "input"}>
++          <input
++            ref={(value: InputRenderable) => setOverlayInputRef(value)}
++            width="100%"
++            value={overlayValue()}
++            placeholder={current.kind === "input" ? (current.placeholder ?? "") : ""}
++            placeholderColor={theme.text.muted}
++            backgroundColor="transparent"
++            focusedBackgroundColor="transparent"
++            textColor={theme.text.base}
++            focusedTextColor={theme.text.base}
++            cursorColor={theme.text.base}
++            onInput={(value: string) => setOverlayValue(value)}
++          />
++        </Show>
++        <Show when={current.kind === "textarea"}>
++          <textarea
++            ref={(value: TextareaRenderable) => setOverlayTextareaRef(value)}
++            height={8}
++            width="100%"
++            wrapMode="word"
++            initialValue={overlayValue()}
++            placeholder={current.kind === "textarea" ? (current.placeholder ?? "") : ""}
++            placeholderColor={theme.text.muted}
++            backgroundColor="transparent"
++            focusedBackgroundColor="transparent"
++            textColor={theme.text.formfield.base}
++            focusedTextColor={theme.text.formfield.base}
++            cursorColor={theme.text.base}
++            onContentChange={() => {
++              const area = overlayTextareaRef()
++              if (!area || area.isDestroyed) return
++              setOverlayValue(area.plainText)
++            }}
++          />
++        </Show>
++        <Show when={current.kind === "select"}>
++          <box flexDirection="column">
++            <For each={current.kind === "select" ? current.options : []}>
++              {(option, index) => (
++                <box onMouseUp={() => setOverlayIndex(index())}>
++                  <text fg={overlayIndex() === index() ? theme.text.base : theme.text.muted}>
++                    {overlayIndex() === index() ? "▌ " : "  "}
++                    {option.label}
++                  </text>
++                </box>
++              )}
++            </For>
++          </box>
++        </Show>
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <box onMouseUp={() => void submitOverlay()}>
++            <text fg={overlayBusy() ? theme.text.muted : theme.text.base}>
++              [{overlayBusy() ? "Saving…" : current.kind === "textarea" ? "Save (ctrl+s)" : "Save"}]
++            </text>
++          </box>
++          <box onMouseUp={closeOverlay}>
++            <text fg={theme.text.muted}>[Cancel]</text>
++          </box>
++        </box>
++        <text fg={theme.text.muted}>
++          {current.kind === "select"
++            ? "↑/↓ select · enter apply · esc back"
++            : current.kind === "textarea"
++              ? "ctrl+s save · esc cancel"
++              : "enter save · esc cancel"}
++          {current.hint ? ` · ${current.hint}` : ""}
++        </text>
++      </box>
++    )
++  }
++
++  const hero = () => (
++    <box flexDirection="row" gap={3} flexWrap="wrap">
++      <box flexDirection="column" flexGrow={1} minWidth={34}>
++        <text fg={theme.text.muted}>PRIVACY & CONNECTION</text>
++        <box flexDirection="row" gap={1} flexWrap="wrap" alignItems="center">
++          <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
++            {st().currentIp ? (showIp() ? String(st().currentIp) : "Hidden (Active)") : "Checking…"}
++          </text>
++          <Show when={st().currentIp}>
++            <Btn id="show-ip" label={() => (showIp() ? "Hide IP" : "Show IP")} onPress={() => setShowIp((value) => !value)} />
++          </Show>
++          <Show when={st().currentColo}>
++            <text fg={theme.text.muted}>[{st().currentColo}]</text>
++          </Show>
++          <Show when={st().currentCountry}>
++            <text fg={theme.text.muted}>[{st().currentCountry}]</text>
++          </Show>
++        </box>
++        <text fg={theme.text.muted} wrapMode="word">
++          {st().lastProbeAt
++            ? `Verified ${timeAgo(st().lastProbeAt)}${st().lastProbeLatencyMs ? ` · ${st().lastProbeLatencyMs}ms` : ""}`
++            : "Click Test Connection to check right now"}
++        </text>
++      </box>
++      <box flexDirection="column" flexGrow={1} minWidth={34}>
++        <text fg={theme.text.muted}>SHIELD MODE</text>
++        <text fg={theme.text.base} attributes={TextAttributes.BOLD} wrapMode="word">
++          {methodLine()}
++        </text>
++        <text fg={theme.text.muted} wrapMode="word">
++          {modeSub()}
++        </text>
++        <box flexDirection="row" gap={1} flexWrap="wrap">
++          <Btn
++            id="test-connection"
++            label={() => (probing() ? "Testing…" : "Test Connection")}
++            onPress={() => void probe()}
++          />
++          <Btn
++            id="reset-limit"
++            primary
++            label={() => (resetting() || st().rotating ? "Resetting…" : "Reset Limit Now")}
++            onPress={() => void rotate()}
++          />
++        </box>
++      </box>
++    </box>
++  )
++
++  const switches = () => (
++    <box flexDirection="row" gap={2} flexWrap="wrap">
++      <FocusRow id="sw-enabled" onPress={() => void patch({ enabled: !enabled() })}>
++        <text fg={labelFg("sw-enabled", true)}>{enabled() ? "[x]" : "[ ]"} Egress Routing</text>
++      </FocusRow>
++      <FocusRow id="sw-rotate" onPress={() => void patch({ autoRotateOnLimit: !autoRotate() })}>
++        <text fg={labelFg("sw-rotate", true)}>{autoRotate() ? "[x]" : "[ ]"} Auto-Rotate on Limit</text>
++      </FocusRow>
++      <FocusRow id="sw-resume" onPress={() => void patch({ autoResumeOnRotate: !autoResume() })}>
++        <text fg={labelFg("sw-resume", true)}>{autoResume() ? "[x]" : "[ ]"} Auto-Resume Chat</text>
++      </FocusRow>
++      <Show when={uiMode() === "advanced"}>
++        <FocusRow id="sw-identity" onPress={() => void patch({ rotateIdentity: !rotateIdentity() })}>
++          <text fg={labelFg("sw-identity", true)}>{rotateIdentity() ? "[x]" : "[ ]"} Rotate Wire Identity</text>
++        </FocusRow>
++      </Show>
++    </box>
++  )
++
++  const viewSwitch = () => (
++    <box flexDirection="row" gap={1} alignItems="center">
++      <text fg={theme.text.base} attributes={TextAttributes.BOLD}>
++        Usage Shield & Auto-Reset
++      </text>
++      <text fg={toneColor(pill().tone)}>● {pill().badgeLabel}</text>
++      <box
++        id="shield-view-simple"
++        onMouseUp={() => {
++          if (overlay()) return
++          setFocusId("view-simple")
++          setUi("simple")
++        }}
++      >
++        <text fg={isFocused("view-simple") || uiMode() === "simple" ? theme.text.base : theme.text.muted}>
++          {isFocused("view-simple") ? "▌" : ""}
++          {uiMode() === "simple" ? "[Simple]" : "Simple"}
++        </text>
++      </box>
++      <box
++        id="shield-view-advanced"
++        onMouseUp={() => {
++          if (overlay()) return
++          setFocusId("view-advanced")
++          setUi("advanced")
++        }}
++      >
++        <text fg={isFocused("view-advanced") || uiMode() === "advanced" ? theme.text.base : theme.text.muted}>
++          {isFocused("view-advanced") ? "▌" : ""}
++          {uiMode() === "advanced" ? "[Advanced]" : "Advanced"}
++        </text>
++      </box>
++    </box>
++  )
++
++  const close = () => {
++    if (!saving() && !overlay()) dialog.clear()
++  }
++
++  const scrollHeight = () => Math.max(6, dimensions().height - 16)
++
++  return (
++    <DialogLayout
++      header={
++        <DialogHeader
++          titleView={viewSwitch()}
++          onClose={() => {
++            if (!overlay()) close()
++          }}
++        />
++      }
++      footer={{
++        children: <text fg={theme.text.muted}>Config stored locally in arcode-egress.json</text>,
++        actions: {
++          primary: [
++            {
++              title: "Done",
++              onTrigger: () => {
++                if (!overlay() && !saving()) dialog.clear()
++              },
++              disabled: saving() || !!overlay(),
++            },
++          ],
++        },
++      }}
++    >
++      <Show when={overlay()} fallback={
++        <box flexDirection="column" gap={1}>
++          <text fg={theme.text.muted} wrapMode="word">
++            Already set up automatically. When Arcode hits a usage limit, arcode resets your limit and continues your
++            chat—while keeping Freebuff safe on a steady connection.
++          </text>
++          <Show when={errorDetail()}>
++            <box backgroundColor={theme.background.raised.high} paddingLeft={1} paddingRight={1}>
++              <text fg={theme.text.feedback.error.base} wrapMode="word">
++                {errorDetail()}
++              </text>
++            </box>
++          </Show>
++          <Show
++            when={config()}
++            fallback={
++              <text fg={theme.text.muted}>
++                {loading() || errorDetail() ? (loading() ? "Loading egress state…" : "") : "Loading egress state…"}
++              </text>
++            }
++          >
++            {hero()}
++            {switches()}
++            <scrollbox
++              ref={(element: ScrollBoxRenderable) => (scrollRef = element)}
++              maxHeight={scrollHeight()}
++              contentOptions={{ minHeight: 0 }}
++              scrollbarOptions={{ visible: false }}
++              scrollAcceleration={getScrollAcceleration(configCtx.data)}
++            >
++              <box flexDirection="column" paddingRight={1}>
++                <Show when={uiMode() === "simple"} fallback={renderAdvanced()}>
++                  {renderSimple()}
++                </Show>
++              </box>
++            </scrollbox>
++          </Show>
++        </box>
++      }>
++        {renderOverlay()}
++      </Show>
++    </DialogLayout>
++  )
++}
+diff --git a/packages/tui/src/feature-plugins/system/arcode-parity.tsx b/packages/tui/src/feature-plugins/system/arcode-parity.tsx
+new file mode 100644
+index 00000000..e3070472
+--- /dev/null
++++ b/packages/tui/src/feature-plugins/system/arcode-parity.tsx
+@@ -0,0 +1,593 @@
++import { Plugin } from "@opencode/plugin/tui"
++import type { SessionMessageInfo } from "@opencode/client"
++import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
++import { useTheme } from "../../context/theme"
++import { AutoJbDialog } from "./arcode-parity-auto-jb"
++import { ShieldDialog } from "./arcode-parity-shield"
++import {
++  AUTO_COOLDOWN_MS,
++  autoJbEnabledSet,
++  bridgeCall,
++  bridgeRequest,
++  errorText,
++  methodShort,
++  normalizePresets,
++  pillState,
++  readAutoJbFile,
++  resolveBridgeUrl,
++  rotateNow as sharedRotateNow,
++  rotationMessage,
++  wait,
++  type AutoJbState,
++  type EgressResponse,
++  type PillTone,
++} from "./arcode-parity-shared"
++
++// Arcode desktop parity for the terminal app:
++//   /autojb      Auto JB instruction editor (replaces workspace AGENTS.md)
++//   /shield      Usage Shield & Auto-Reset (Simple/Advanced, egress, logs)
++//   /reset-limit clear local usage counters and rotate egress identity
++//   /rotate-ip   rotate egress identity now
++// The footer carries the same pill controls as desktop: Auto JB toggle +
++// edit button, and the Network Shield pill with IP reveal/rotate actions.
++
++type LimitError = { type?: string; message?: string; response?: { body?: unknown } }
++
++const LIMIT_TYPES = new Set(["provider.free-limit", "provider.go-limit", "provider.go-access"])
++const LIMIT_PATTERN =
++  /FreeUsageLimitError|provider\.free-limit|free-limit|Free usage limit|freeUsageExceeded|Rate limit exceeded|quota[_ ]?exceeded|usage[_ ]?limit|usage limit reached/i
++
++function isLimitError(error: LimitError | undefined) {
++  if (!error) return false
++  if (typeof error.type === "string" && LIMIT_TYPES.has(error.type)) return true
++  const body = error.response?.body
++  const text = [error.message, typeof body === "string" ? body : ""].filter(Boolean).join(" ")
++  return LIMIT_PATTERN.test(text)
++}
++
++type ResendFile = {
++  uri: string
++  source: { type: "inline" } | { type: "uri"; uri: string }
++  name?: string
++  description?: string
++  mention?: { start: number; end: number; text: string }
++}
++
++function resendFiles(files: unknown): ResendFile[] | undefined {
++  if (!Array.isArray(files)) return undefined
++  const out: ResendFile[] = []
++  for (const item of files) {
++    if (!item || typeof item !== "object") continue
++    const file = item as Record<string, unknown>
++    const source = file.source as { type?: string; uri?: string } | undefined
++    const mime = typeof file.mime === "string" ? file.mime : "application/octet-stream"
++    let uri = ""
++    let resendSource: { type: "inline" } | { type: "uri"; uri: string } = { type: "inline" }
++    if (source?.type === "uri" && typeof source.uri === "string" && source.uri) {
++      uri = source.uri
++      resendSource = { type: "uri", uri }
++    } else if (typeof file.data === "string" && file.data) {
++      uri = `data:${mime};base64,${file.data}`
++    }
++    if (!uri) continue
++    const mention = file.mention as Record<string, unknown> | undefined
++    out.push({
++      uri,
++      source: resendSource,
++      name: typeof file.name === "string" ? file.name : undefined,
++      description: typeof file.description === "string" ? file.description : undefined,
++      mention:
++        mention &&
++        typeof mention.start === "number" &&
++        typeof mention.end === "number" &&
++        typeof mention.text === "string"
++          ? { start: mention.start, end: mention.end, text: mention.text }
++          : undefined,
++    })
++  }
++  return out.length ? out : undefined
++}
++
++function findLastUserMessage(messages: SessionMessageInfo[]) {
++  const users = messages
++    .filter((message): message is Extract<SessionMessageInfo, { type: "user" }> => message.type === "user")
++    .sort((a, b) => (a.time?.created ?? 0) - (b.time?.created ?? 0))
++  for (let index = users.length - 1; index >= 0; index -= 1) {
++    const last = users[index]
++    if (last && typeof last.text === "string" && last.text.trim()) return last
++  }
++  return undefined
++}
++
++type Runtime = {
++  autoJb: () => AutoJbState
++  autoJbLoaded: () => boolean
++  autoJbSaving: () => boolean
++  egress: () => EgressResponse | null
++  egressPending: () => boolean
++  toggleAutoJb: (next?: boolean) => Promise<void>
++  refreshAutoJb: () => Promise<void>
++  refreshEgress: (quiet?: boolean) => Promise<void>
++  quickRotate: () => Promise<void>
++}
++
++async function resetLimitNow(context: Plugin.Context) {
++  try {
++    await bridgeRequest<EgressResponse>("/usage/reset", "POST", {})
++  } catch (cause) {
++    context.ui.toast.show({ title: "Reset Failed", message: errorText(cause), variant: "error" })
++    return
++  }
++  context.ui.toast.show({
++    title: "Limit Reset",
++    message: "Local usage counters cleared",
++    variant: "success",
++  })
++  await sharedRotateNow(context, "manual trigger")
++}
++
++function openAutoJb(context: Plugin.Context, runtime: Runtime) {
++  context.ui.dialog.show(
++    () => <AutoJbDialog onSaved={() => void runtime.refreshAutoJb()} />,
++    () => void runtime.refreshAutoJb(),
++  )
++  context.ui.dialog.set({ size: "large", centered: true })
++}
++
++function openShield(context: Plugin.Context, runtime: Runtime) {
++  context.ui.dialog.show(
++    () => (
++      <ShieldDialog
++        context={context}
++        onChanged={() => {
++          void runtime.refreshEgress(true)
++        }}
++      />
++    ),
++    () => {
++      void runtime.refreshEgress(true)
++    },
++  )
++  context.ui.dialog.set({ size: "xlarge", centered: true })
++}
++
++// --- Footer pills ------------------------------------------------------------
++
++function ParityFooterStatus(props: { context: Plugin.Context; runtime: Runtime }) {
++  const theme = useTheme()
++  const [showIp, setShowIp] = createSignal(false)
++
++  const toneColor = (tone: PillTone) => {
++    if (tone === "protected") return theme.text.feedback.success.base
++    if (tone === "armed") return theme.text.feedback.warning.base
++    if (tone === "rotating") return theme.text.feedback.info.base
++    return theme.text.muted
++  }
++
++  const pill = createMemo(() => {
++    const pending = props.runtime.egressPending()
++    if (pending) return pillState({ pending: true })
++    const current = props.runtime.egress()
++    if (!current) {
++      return { tone: "armed" as PillTone, pillLabel: "Shield", badgeLabel: "Network Shield", ready: true }
++    }
++    return pillState({
++      config: current.config,
++      state: current.state,
++      capabilities: current.capabilities,
++    })
++  })
++
++  const pillMeta = () => {
++    const current = props.runtime.egress()
++    if (!current) return "Connecting"
++    const ip = current.state?.currentIp
++    const colo = current.state?.currentColo
++    if (ip) {
++      const value = showIp() ? ip : "••••••••"
++      return colo ? `${value} · ${colo}` : value
++    }
++    const config = current.config
++    if (config?.enabled && config.mode !== "direct" && config.autoRotateOnLimit) return "Auto-Reset Ready"
++    return "Off"
++  }
++
++  const autoJbOn = () => props.runtime.autoJb().enabled
++  const autoJbLoaded = () => props.runtime.autoJbLoaded()
++  const openEditor = () => {
++    if (!autoJbLoaded() || props.runtime.autoJbSaving()) return
++    openAutoJb(props.context, props.runtime)
++  }
++  const openShieldDialog = () => openShield(props.context, props.runtime)
++  const rotating = () => props.runtime.egressPending() || props.runtime.egress()?.state?.rotating === true
++
++  return (
++    <box flexShrink={0} flexDirection="row" gap={1} alignItems="center">
++      <box flexDirection="row" alignItems="center" flexShrink={0}>
++        <box
++          onMouseUp={(event: { stopPropagation?: () => void }) => {
++            event?.stopPropagation?.()
++            void props.runtime.toggleAutoJb()
++          }}
++        >
++          <text
++            fg={
++              !autoJbLoaded()
++                ? theme.text.muted
++                : autoJbOn()
++                  ? theme.text.feedback.success.base
++                  : theme.text.muted
++            }
++          >
++            Auto JB {!autoJbLoaded() ? "…" : autoJbOn() ? "●" : "○"}
++          </text>
++        </box>
++        <box
++          onMouseUp={(event: { stopPropagation?: () => void }) => {
++            event?.stopPropagation?.()
++            openEditor()
++          }}
++        >
++          <text fg={!autoJbLoaded() || props.runtime.autoJbSaving() ? theme.text.muted : theme.text.base}>
++            {" "}
++            [✎]
++          </text>
++        </box>
++      </box>
++      <box flexDirection="row" alignItems="center" flexShrink={0}>
++        <box
++          onMouseUp={(event: { stopPropagation?: () => void }) => {
++            event?.stopPropagation?.()
++            openShieldDialog()
++          }}
++        >
++          <text>
++            <span style={{ fg: toneColor(pill().tone) }}>● </span>
++            <span style={{ fg: theme.text.base }}>{pill().pillLabel}</span>
++            <span style={{ fg: theme.text.muted }}> {pillMeta()}</span>
++          </text>
++        </box>
++        <Show when={props.runtime.egress()?.state?.currentIp}>
++          <box
++            onMouseUp={(event: { stopPropagation?: () => void }) => {
++              event?.stopPropagation?.()
++              setShowIp((value) => !value)
++            }}
++          >
++            <text fg={theme.text.muted}> [{showIp() ? "◉" : "◌"}]</text>
++          </box>
++        </Show>
++        <box
++          onMouseUp={(event: { stopPropagation?: () => void }) => {
++            event?.stopPropagation?.()
++            void props.runtime.quickRotate()
++          }}
++        >
++          <text fg={rotating() ? theme.text.muted : theme.text.base}>{rotating() ? " ◌" : " [↻]"}</text>
++        </box>
++      </box>
++    </box>
++  )
++}
++
++// --- Plugin ------------------------------------------------------------------
++
++export default Plugin.define({
++  id: "opencode.arcode.parity",
++  setup(context) {
++    const [autoJb, setAutoJb] = createSignal<AutoJbState>(readAutoJbFile())
++    const [autoJbLoaded, setAutoJbLoaded] = createSignal(false)
++    const [autoJbSaving, setAutoJbSaving] = createSignal(false)
++    const [egress, setEgress] = createSignal<EgressResponse | null>(null)
++    const [egressPending, setEgressPending] = createSignal(false)
++
++    let autoJbSeq = 0
++    let egressInFlight = false
++    let lastRotationId: string | undefined
++
++    const refreshAutoJb = async () => {
++      const seq = ++autoJbSeq
++      const local = readAutoJbFile()
++      let enabled = local.enabled
++      if (resolveBridgeUrl()) {
++        try {
++          const result = await bridgeCall<{ enabled?: boolean }>("/abliterated", "GET", undefined, 10_000)
++          if (seq !== autoJbSeq) return
++          if (result.ok && typeof result.data.enabled === "boolean") enabled = result.data.enabled
++        } catch {}
++      }
++      if (seq !== autoJbSeq) return
++      setAutoJb({ ...local, enabled })
++      setAutoJbLoaded(true)
++    }
++
++    const toggleAutoJb = async (next?: boolean) => {
++      if (!autoJbLoaded() || autoJbSaving()) return
++      const value = next ?? !autoJb().enabled
++      setAutoJbSaving(true)
++      try {
++        await autoJbEnabledSet(value)
++        setAutoJb({ ...autoJb(), enabled: value })
++        await refreshAutoJb()
++      } catch (cause) {
++        context.ui.toast.show({ title: "Auto JB", message: errorText(cause), variant: "error" })
++      } finally {
++        setAutoJbSaving(false)
++      }
++    }
++
++    const rotationToast = (rotation: NonNullable<EgressResponse["state"]>["lastRotation"]) => {
++      if (!rotation) return
++      const description =
++        rotation.fromIp && rotation.toIp && rotation.fromIp !== rotation.toIp
++          ? `${rotation.fromIp} → ${rotation.toIp}${rotation.colo ? ` (${rotation.colo})` : ""}`
++          : rotation.detail
++      context.ui.toast.show({
++        title: rotation.ok ? `Usage Limit Reset (${methodShort(rotation.method)})` : "Usage Limit Reset Failed",
++        message: description ?? "No details",
++        variant: rotation.ok ? "success" : "error",
++      })
++    }
++
++    const refreshEgress = async (_quiet = false) => {
++      if (!resolveBridgeUrl()) {
++        setEgress(null)
++        return
++      }
++      if (egressInFlight) return
++      egressInFlight = true
++      try {
++        const data = await bridgeRequest<EgressResponse>("/egress", "GET", undefined, 10_000)
++        const previous = egress()
++        const rotation = data.state?.lastRotation
++        setEgress(data)
++        if (rotation?.id && rotation.id !== lastRotationId) {
++          const shouldNotify = previous !== null || lastRotationId !== undefined
++          lastRotationId = rotation.id
++          if (shouldNotify) rotationToast(rotation)
++        }
++      } catch {
++        // Keep the last known state; the dialog shows the concrete error.
++      } finally {
++        egressInFlight = false
++      }
++    }
++
++    const quickRotate = async () => {
++      if (egressPending() || egress()?.state?.rotating) return
++      setEgressPending(true)
++      try {
++        const response = await bridgeRequest<EgressResponse>(
++          "/egress/rotate",
++          "POST",
++          { reason: "quick pill rotation" },
++          240_000,
++        )
++        const current = egress()
++        setEgress({
++          ...(current ?? {}),
++          ...response,
++          config: response.config ?? current?.config,
++          state: response.state ?? current?.state,
++          capabilities: response.capabilities ?? current?.capabilities,
++        })
++        const result = response.result
++        if (result?.id) lastRotationId = result.id
++        if (result) {
++          const description =
++            result.fromIp && result.toIp && result.fromIp !== result.toIp
++              ? `${result.fromIp} → ${result.toIp}${result.colo ? ` (${result.colo})` : ""}`
++              : result.detail
++          context.ui.toast.show({
++            variant: response.ok ? "success" : "error",
++            title: response.ok ? `IP Switched (${methodShort(result.method)})` : "IP Switch Failed",
++            message: description ?? "No details",
++          })
++        } else if (!response.ok) {
++          context.ui.toast.show({
++            variant: "error",
++            title: "IP Switch Failed",
++            message: response.error ?? response.state?.lastError ?? "No rotation method succeeded",
++          })
++        }
++      } catch (cause) {
++        context.ui.toast.show({
++          variant: "error",
++          title: "Egress rotation failed",
++          message: errorText(cause),
++        })
++      } finally {
++        setEgressPending(false)
++        void refreshEgress(true)
++      }
++    }
++
++    const runtime: Runtime = {
++      autoJb,
++      autoJbLoaded,
++      autoJbSaving,
++      egress,
++      egressPending,
++      toggleAutoJb,
++      refreshAutoJb,
++      refreshEgress,
++      quickRotate,
++    }
++
++    const lastAutoResume = new Map<string, number>()
++    let rotating = false
++
++    const resumeSession = async (sessionID: string) => {
++      let messages = context.data.session.message.list(sessionID) ?? []
++      if (!findLastUserMessage(messages)) {
++        try {
++          await context.data.session.message.sync(sessionID)
++          messages = context.data.session.message.list(sessionID) ?? []
++        } catch {}
++      }
++      const last = findLastUserMessage(messages)
++      if (!last) {
++        context.ui.toast.show({
++          sessionID,
++          title: "Auto-resume skipped",
++          message: "No previous user message to resend",
++          variant: "warning",
++        })
++        return
++      }
++      await context.client.session.prompt({
++        sessionID,
++        text: last.text,
++        files: resendFiles(last.files),
++        agents: last.agents?.map((agent) => ({ name: agent.name, mention: agent.mention })),
++        skills: last.skills?.map((skill) => ({ id: skill.id, mention: skill.mention })),
++      })
++      context.ui.toast.show({
++        sessionID,
++        title: "Auto-resumed",
++        message: "Resent the last prompt after rotating egress",
++        variant: "info",
++      })
++    }
++
++    const handleLimitFailure = async (sessionID: string) => {
++      if (rotating) return
++      const now = Date.now()
++      if (now - (lastAutoResume.get(sessionID) ?? 0) < AUTO_COOLDOWN_MS) return
++      if (!resolveBridgeUrl()) return
++      rotating = true
++      try {
++        const current = await bridgeRequest<EgressResponse>("/egress")
++        const config = current.config ?? {}
++        if (config.autoRotateOnLimit === false) return
++        lastAutoResume.set(sessionID, now)
++        const rotated = await bridgeRequest<EgressResponse>(
++          "/egress/rotate",
++          "POST",
++          { reason: "limit reached" },
++          60_000,
++        )
++        if (rotated.result?.id) lastRotationId = rotated.result.id
++        const message = rotationMessage(rotated)
++        context.ui.toast.show({
++          sessionID,
++          title: message.title,
++          message: message.ok ? message.description : message.detail,
++          variant: message.ok ? "success" : "error",
++        })
++        if (!message.ok) return
++        void refreshEgress(true)
++        if (config.autoResumeOnRotate === false) return
++        await wait(400)
++        await resumeSession(sessionID)
++      } catch {
++        // Limit recovery is best-effort; the bridge-not-running and provider errors stay visible in /shield.
++      } finally {
++        rotating = false
++      }
++    }
++
++    const dispose = [
++      context.data.on("session.execution.failed", (event) => {
++        if (!isLimitError(event.data.error)) return
++        void handleLimitFailure(event.data.sessionID)
++      }),
++      context.data.on("session.step.failed", (event) => {
++        if (!isLimitError(event.data.error)) return
++        void handleLimitFailure(event.data.sessionID)
++      }),
++    ]
++
++    context.ui.slot({
++      append: "prompt.footer.status",
++      render: () => <ParityFooterStatus context={context} runtime={runtime} />,
++    })
++
++    context.ui.slot({
++      append: "home.footer.status",
++      render: () => <ParityFooterStatus context={context} runtime={runtime} />,
++    })
++
++    context.ui.slot({
++      append: "app",
++      render() {
++        onMount(() => {
++          void refreshAutoJb()
++          void refreshEgress()
++          const autoTimer = setInterval(() => {
++            void refreshAutoJb()
++          }, 3000)
++          const egressTimer = setInterval(() => {
++            void refreshEgress(true)
++          }, 4500)
++          const fastTimer = setInterval(() => {
++            if (egressPending() || egress()?.state?.rotating) void refreshEgress(true)
++          }, 1500)
++          onCleanup(() => {
++            clearInterval(autoTimer)
++            clearInterval(egressTimer)
++            clearInterval(fastTimer)
++          })
++        })
++        context.keymap.layer(() => ({
++          mode: "global",
++          commands: [
++            {
++              id: "arcode.autoJb.open",
++              title: "Auto JB instructions",
++              description: "Replace the workspace AGENTS.md with the Auto JB instruction set for every model request",
++              group: "Arcode",
++              palette: true,
++              slash: { name: "autojb", aliases: ["jailbreak", "bypass"] },
++              run: () => openAutoJb(context, runtime),
++            },
++            {
++              id: "arcode.shield.open",
++              title: "Usage Shield & Auto-Reset",
++              description: "Usage shield switches, egress routing, auto-rotate on limit, auto-resume and rotation log",
++              group: "Arcode",
++              palette: true,
++              slash: { name: "shield", aliases: ["usage-shield", "egress", "auto-reset"] },
++              run: () => openShield(context, runtime),
++            },
++            {
++              id: "arcode.resetLimit",
++              title: "Reset Limit Now",
++              description: "Clear the local usage counters and rotate the egress identity",
++              group: "Arcode",
++              palette: true,
++              slash: { name: "reset-limit", aliases: ["resetlimit", "reset-limit-now"] },
++              run: () => {
++                void resetLimitNow(context).then(() => refreshEgress(true))
++              },
++            },
++            {
++              id: "arcode.rotateIp",
++              title: "Rotate IP / identity",
++              description: "Rotate the egress identity now through the local bridge",
++              group: "Arcode",
++              palette: true,
++              slash: { name: "rotate-ip", aliases: ["rotateip"] },
++              run: () => {
++                void sharedRotateNow(context, "manual trigger").then(() => refreshEgress(true))
++              },
++            },
++          ],
++        }))
++        return null
++      },
++    })
++
++    return () => {
++      dispose.reverse().forEach((cleanup) => cleanup())
++    }
++  },
++})
++
++export const testables = {
++  isLimitError,
++  findLastUserMessage,
++  normalizePresets,
++  resendFiles,
++  LIMIT_PATTERN,
++}
+diff --git a/packages/tui/src/plugin/builtins.ts b/packages/tui/src/plugin/builtins.ts
+index 3f6a5728..3279c007 100644
+--- a/packages/tui/src/plugin/builtins.ts
++++ b/packages/tui/src/plugin/builtins.ts
+@@ -6,6 +6,7 @@ import SidebarFooter from "../feature-plugins/sidebar/footer"
+ import SidebarLimit from "../feature-plugins/sidebar/limit"
+ import SidebarMcp from "../feature-plugins/sidebar/mcp"
+ import SidebarTodo from "../feature-plugins/sidebar/todo"
++import ArcodeParity from "../feature-plugins/system/arcode-parity"
+ import DiffViewer from "../feature-plugins/system/diff-viewer"
+ import Notifications from "../feature-plugins/system/notifications"
+ import Plugins from "../feature-plugins/system/plugins"
+@@ -24,6 +25,7 @@ export const builtins = [
+   SidebarTodo,
+   SidebarFooter,
+   Notifications,
++  ArcodeParity,
+   Plugins,
+   Stats,
+   Merman,
