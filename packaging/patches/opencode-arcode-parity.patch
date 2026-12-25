@@ -4259,10 +4259,10 @@ index 00000000..a275658a
 +}
 diff --git a/packages/tui/src/feature-plugins/system/arcode-parity.tsx b/packages/tui/src/feature-plugins/system/arcode-parity.tsx
 new file mode 100644
-index 00000000..e3070472
+index 00000000..479b56a4
 --- /dev/null
 +++ b/packages/tui/src/feature-plugins/system/arcode-parity.tsx
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,603 @@
 +import { Plugin } from "@opencode/plugin/tui"
 +import type { SessionMessageInfo } from "@opencode/client"
 +import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
@@ -4270,7 +4270,6 @@ index 00000000..e3070472
 +import { AutoJbDialog } from "./arcode-parity-auto-jb"
 +import { ShieldDialog } from "./arcode-parity-shield"
 +import {
-+  AUTO_COOLDOWN_MS,
 +  autoJbEnabledSet,
 +  bridgeCall,
 +  bridgeRequest,
@@ -4301,6 +4300,13 @@ index 00000000..e3070472
 +const LIMIT_TYPES = new Set(["provider.free-limit", "provider.go-limit", "provider.go-access"])
 +const LIMIT_PATTERN =
 +  /FreeUsageLimitError|provider\.free-limit|free-limit|Free usage limit|freeUsageExceeded|Rate limit exceeded|quota[_ ]?exceeded|usage[_ ]?limit|usage limit reached/i
++
++// Auto-rotate-on-limit runs silently: on a 429 the plugin rotates egress and
++// resends the last prompt with no disruptive toast (the footer pill is the only
++// feedback). A sliding window caps the attempts so a fully rate-limited egress
++// pool cannot spin forever; once exhausted it pauses and informs the user once.
++const AUTO_ROTATE_WINDOW_MS = 10 * 60 * 1000
++const AUTO_ROTATE_MAX_PER_WINDOW = 4
 +
 +function isLimitError(error: LimitError | undefined) {
 +  if (!error) return false
@@ -4679,7 +4685,7 @@ index 00000000..e3070472
 +      quickRotate,
 +    }
 +
-+    const lastAutoResume = new Map<string, number>()
++    const autoRotateState = new Map<string, { attempts: number[]; notified: boolean }>()
 +    let rotating = false
 +
 +    const resumeSession = async (sessionID: string) => {
@@ -4707,25 +4713,35 @@ index 00000000..e3070472
 +        agents: last.agents?.map((agent) => ({ name: agent.name, mention: agent.mention })),
 +        skills: last.skills?.map((skill) => ({ id: skill.id, mention: skill.mention })),
 +      })
-+      context.ui.toast.show({
-+        sessionID,
-+        title: "Auto-resumed",
-+        message: "Resent the last prompt after rotating egress",
-+        variant: "info",
-+      })
 +    }
 +
 +    const handleLimitFailure = async (sessionID: string) => {
 +      if (rotating) return
-+      const now = Date.now()
-+      if (now - (lastAutoResume.get(sessionID) ?? 0) < AUTO_COOLDOWN_MS) return
 +      if (!resolveBridgeUrl()) return
++      const now = Date.now()
++      const state = autoRotateState.get(sessionID) ?? { attempts: [], notified: false }
++      state.attempts = state.attempts.filter((at) => now - at < AUTO_ROTATE_WINDOW_MS)
++      if (state.attempts.length >= AUTO_ROTATE_MAX_PER_WINDOW) {
++        if (!state.notified) {
++          state.notified = true
++          context.ui.toast.show({
++            sessionID,
++            title: "Auto-rotate paused",
++            message: "Every egress route is rate-limited right now. Switch to mobile data or add a proxy in /shield.",
++            variant: "warning",
++          })
++        }
++        autoRotateState.set(sessionID, state)
++        return
++      }
++      state.notified = false
++      state.attempts.push(now)
++      autoRotateState.set(sessionID, state)
 +      rotating = true
 +      try {
 +        const current = await bridgeRequest<EgressResponse>("/egress")
 +        const config = current.config ?? {}
 +        if (config.autoRotateOnLimit === false) return
-+        lastAutoResume.set(sessionID, now)
 +        const rotated = await bridgeRequest<EgressResponse>(
 +          "/egress/rotate",
 +          "POST",
@@ -4734,16 +4750,10 @@ index 00000000..e3070472
 +        )
 +        if (rotated.result?.id) lastRotationId = rotated.result.id
 +        const message = rotationMessage(rotated)
-+        context.ui.toast.show({
-+          sessionID,
-+          title: message.title,
-+          message: message.ok ? message.description : message.detail,
-+          variant: message.ok ? "success" : "error",
-+        })
-+        if (!message.ok) return
 +        void refreshEgress(true)
++        if (!message.ok) return
 +        if (config.autoResumeOnRotate === false) return
-+        await wait(400)
++        await wait(150)
 +        await resumeSession(sessionID)
 +      } catch {
 +        // Limit recovery is best-effort; the bridge-not-running and provider errors stay visible in /shield.

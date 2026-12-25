@@ -100,8 +100,12 @@ The Termux TUI plugin exposes the desktop Usage Shield and Auto-Reset controls:
   `provider.go-limit`, `provider.go-access`, or a quota message) the plugin
   checks the bridge's `/egress` config. If Auto-Rotate on Limit is on it
   rotates; if rotation succeeds and Auto-Resume Chat is on it resends the last
-  user message (files, agents and skills included) after a short delay. A 45 s
-  per-session cooldown prevents rotation loops.
+  user message (files, agents and skills included) after a short delay. This
+  runs silently — the footer pill is the only feedback, so a 429 never
+  interrupts you with a popup. A sliding window (at most 4 rotations per 10
+  minutes per session) prevents rotation loops; once exhausted the plugin
+  pauses and shows one `Auto-rotate paused` notice suggesting mobile data or
+  a proxy in `/shield`.
 
 The TUI talks to the bridge started by `launcher/termux/arcode` (see
 [`BUILDING-TERMUX.md`](BUILDING-TERMUX.md#local-egress-bridge-lifecycle)). When

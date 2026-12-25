@@ -142,7 +142,10 @@ When a session fails with a provider free/Go limit error
 (`provider.free-limit`, `provider.go-limit`, `provider.go-access`, or a quota
 message) and Auto-Rotate on Limit is enabled, the plugin asks the bridge to
 rotate egress. If rotation succeeds and Auto-Resume Chat is enabled, it resends
-the last user message after a short delay, with a 45 s per-session cooldown.
+the last user message after a short delay. The whole rotate-and-resume runs
+silently (the footer pill is the only feedback), capped by a sliding window of
+4 rotations per 10 minutes per session; once exhausted it pauses and shows one
+`Auto-rotate paused` notice.
 When the bridge is unreachable the dialogs show `bridge not running` and no
 rotation is attempted.
 
