@@ -864,7 +864,7 @@ async function rotateTor(root) {
   const curl = curlBinary(root)
   if (tor.started) {
     const first = await trace(tor.socksPort, curl)
-    if (first.ok) return { ok: true, trace: first, note: 'Tor circuit started' }
+    if (first.ok) return { ok: true, trace: first, note: 'Tor circuit started', socksPort: tor.socksPort }
   }
   const response = await new Promise((resolve, reject) => {
     const socket = net.connect({ host: '127.0.0.1', port: tor.controlPort })
@@ -1623,6 +1623,90 @@ function makeProxiedConnection(proxyUrl, target) {
       })
       .catch((err) => callback(err))
   }
+}
+
+// Bun's fetch rejects socks5:// and socks5h:// proxy env values with
+// UnsupportedProxyProtocol, so the engine receives a local HTTP proxy instead.
+// It resolves the active egress transport per connection (direct when egress is
+// off), which also lets rotations and config changes affect the next request
+// without respawning the engine.
+function startLocalEgressProxy(resolveProxyUrl) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer()
+    const openTunnel = async (targetHost, targetPort) => {
+      const proxyUrl = resolveProxyUrl()
+      if (!proxyUrl) return net.connect({ host: targetHost, port: targetPort })
+      if (/^socks5h?:/i.test(proxyUrl)) return connectViaSocks5(proxyUrl, targetHost, targetPort)
+      return connectViaHttpProxy(proxyUrl, targetHost, targetPort)
+    }
+    const rejectClient = (socket, status, text) => {
+      if (socket.destroyed) return
+      try { socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`) } catch {}
+    }
+    server.on('connect', (req, clientSocket, head) => {
+      const match = /^\[?([^\]]+?)\]?:(\d+)$/.exec(String(req.url ?? '').trim())
+      if (!match) {
+        rejectClient(clientSocket, 400, 'Bad Request')
+        return
+      }
+      const targetHost = match[1]
+      const targetPort = Number(match[2])
+      clientSocket.on('error', () => {})
+      openTunnel(targetHost, targetPort).then((upstream) => {
+        upstream.on('error', () => clientSocket.destroy())
+        clientSocket.on('close', () => upstream.destroy())
+        upstream.on('close', () => clientSocket.destroy())
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        if (head && head.length) upstream.write(head)
+        clientSocket.pipe(upstream)
+        upstream.pipe(clientSocket)
+      }).catch((err) => {
+        rejectClient(clientSocket, 502, 'Bad Gateway')
+        console.error(`[egress-bridge] local proxy CONNECT ${targetHost}:${targetPort} failed: ${err.message ?? err}`)
+      })
+    })
+    server.on('request', (req, res) => {
+      let target
+      try { target = new URL(req.url ?? '') } catch { target = null }
+      if (!target || target.protocol !== 'http:') {
+        res.writeHead(400, { 'content-type': 'text/plain' })
+        res.end('absolute http URL required')
+        return
+      }
+      const targetPort = Number(target.port || 80)
+      const upgrade = Boolean(req.headers.upgrade)
+      const drop = new Set(['proxy-connection', 'proxy-authorization', 'connection', 'keep-alive'])
+      const headLines = [`${req.method} ${target.pathname}${target.search} HTTP/1.1`]
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        const name = req.rawHeaders[i]
+        if (drop.has(name.toLowerCase())) continue
+        headLines.push(`${name}: ${req.rawHeaders[i + 1]}`)
+      }
+      headLines.push(`Connection: ${upgrade ? 'upgrade' : 'close'}`)
+      const head = headLines.join('\r\n') + '\r\n\r\n'
+      const client = req.socket
+      client.on('error', () => {})
+      openTunnel(target.hostname, targetPort).then((upstream) => {
+        upstream.on('error', () => client.destroy())
+        client.on('close', () => upstream.destroy())
+        upstream.on('close', () => { if (!upgrade) client.destroy() })
+        upstream.write(head)
+        req.pipe(upstream)
+        upstream.pipe(client)
+      }).catch((err) => {
+        if (!res.headersSent) res.writeHead(502, { 'content-type': 'text/plain' })
+        res.end(`egress proxy error: ${err.message ?? err}`)
+      })
+    })
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        server,
+        url: `http://127.0.0.1:${server.address().port}`,
+        close: () => new Promise((done) => server.close(() => done())),
+      })
+    })
+  })
 }
 
 function joinUpstreamUrl(baseUrl, incomingUrl, stripPrefix = '') {
@@ -2494,11 +2578,12 @@ export async function main(argv = process.argv.slice(2)) {
   const caps = await refreshCapabilities(capabilities(root), root)
   const isUpstreamMode = runtime.activeProfile.mode === 'upstream'
   let proc = null
+  let localProxy = null
   let upstreamUrl = runtime.activeProfile.upstream
   let upstreamAuth = null
   if (!isUpstreamMode) {
-    const initialProxy = activeEgressProxyUrl(config, caps)
-    proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, initialProxy)
+    localProxy = await startLocalEgressProxy(() => activeEgressProxyUrl(config, caps))
+    proc = startEngine({ ...opts, engine: runtime.activeProfile.engine ?? opts.engine, engineArgs: runtime.activeProfile.engineArgs }, localProxy.url)
     const engineInfo = await waitEngineUrl(proc)
     upstreamUrl = engineInfo.url
     upstreamAuth = engineBasicAuth(engineInfo.password)
@@ -2623,6 +2708,10 @@ export async function main(argv = process.argv.slice(2)) {
               result: { id: failed.id, method: failed.method, fromIp: failed.fromIp, toIp: null, detail: failed.detail },
             })
             return
+          }
+          if (usedMethod === 'tor') {
+            caps.torPortOpen = true
+            caps.activeTorPort = outcome.socksPort ?? torPaths(root).socksPort
           }
           const entry = recordRotation(state, config, outcome, usedMethod, fromIp, reason)
           await flush()
@@ -2936,6 +3025,7 @@ export async function main(argv = process.argv.slice(2)) {
     if (stopping) return
     stopping = true
     server.close()
+    try { localProxy?.server.close() } catch {}
     stopChild(proc?.child)
     stopChild(wireproxyChild)
     stopChild(sshChild)
@@ -2948,6 +3038,7 @@ export async function main(argv = process.argv.slice(2)) {
   process.on('exit', () => { if (lock.lockFile) releaseBridgeLock(lock.lockFile) })
   proc?.child?.once('exit', () => {
     server.close()
+    try { localProxy?.server.close() } catch {}
     if (lock.lockFile) releaseBridgeLock(lock.lockFile)
     process.exit(0)
   })

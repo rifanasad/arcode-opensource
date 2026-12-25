@@ -104,6 +104,7 @@ await fsp.writeFile(stub, [
   "const port = idx === -1 ? 0 : Number(args[idx + 1])",
   "http.createServer((req, res) => {",
   "  if (req.url === '/api/ping') { res.writeHead(200, {'content-type':'text/plain'}); res.end('pong'); return }",
+  "  if (req.url === '/api/env') { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({httpProxy:process.env.HTTP_PROXY??null,httpsProxy:process.env.HTTPS_PROXY??null,allProxy:process.env.ALL_PROXY??null,noProxy:process.env.NO_PROXY??null})); return }",
   "  if (req.url.startsWith('/api/skill')) { res.writeHead(200, {'content-type':'application/json'}); res.end(JSON.stringify({location:{directory:'/tmp'},data:[{name:'demo-skill',description:'stock engine shape',location:'/builtin/demo-skill.md',content:'body'}]})); return }",
   "  if (req.url === '/api/stream') { res.writeHead(200, {'content-type':'text/event-stream'}); res.write('data: ok\\n\\n'); res.end(); return }",
   "  if (req.url === '/api/session/ses_gone/inbox') { res.writeHead(404, {'content-type':'application/json'}); res.end(JSON.stringify({_tag:'SessionNotFoundError',sessionID:'ses_gone',message:'Session not found: ses_gone'})); return }",
@@ -289,6 +290,60 @@ await check('config POST persists arcode-egress.json', async () => {
   assert(body.config.activeMethod === 'tor', 'config not echoed')
   await fsp.access(path.join(root, 'arcode-egress.json'))
   return 'state file written'
+})
+
+await check('engine receives the local egress relay, not SOCKS env', async () => {
+  const body = await (await fetch(bridgeUrl + '/api/env')).json()
+  const relay = /^http:\/\/127\.0\.0\.1:\d+$/.test(body.httpProxy ?? '')
+  assert(relay, `HTTP_PROXY is not the local relay: ${body.httpProxy}`)
+  assert(body.httpProxy === body.httpsProxy && body.httpsProxy === body.allProxy, `proxy env mismatch: ${JSON.stringify(body)}`)
+  assert(/(^|,)127\.0\.0\.1(,|$)/.test(body.noProxy ?? ''), `NO_PROXY missing loopback: ${body.noProxy}`)
+  return `relay ${body.httpProxy}`
+})
+
+await check('local relay forwards plain HTTP proxy requests', async () => {
+  const { httpProxy } = await (await fetch(bridgeUrl + '/api/env')).json()
+  const before = await (await fetch(bridgeUrl + '/_arcodeapp/egress')).json()
+  // The relay follows the active egress config; pin it to direct so the
+  // loopback echo target stays reachable without a SOCKS transport.
+  await fetch(bridgeUrl + '/_arcodeapp/egress/config', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ activeMethod: 'direct' }),
+  })
+  const echo = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'x-echo': req.headers['x-probe'] ?? '' })
+    res.end('relay-ok')
+  })
+  await new Promise((resolve) => echo.listen(0, '127.0.0.1', resolve))
+  const echoPort = echo.address().port
+  const proxy = new URL(httpProxy)
+  try {
+    const relayResponse = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: proxy.hostname,
+        port: proxy.port,
+        method: 'GET',
+        path: `http://127.0.0.1:${echoPort}/probe`,
+        headers: { 'x-probe': 'relay', host: `127.0.0.1:${echoPort}` },
+      }, resolve)
+      req.on('error', reject)
+      req.end()
+    })
+    assert(relayResponse.statusCode === 200, `relay status ${relayResponse.statusCode}`)
+    let text = ''
+    for await (const chunk of relayResponse) text += chunk
+    assert(text === 'relay-ok', `relay body ${text}`)
+    assert(relayResponse.headers['x-echo'] === 'relay', `relay headers dropped: ${JSON.stringify(relayResponse.headers)}`)
+    return `relay forwarded to ${httpProxy}`
+  } finally {
+    echo.close()
+    await fetch(bridgeUrl + '/_arcodeapp/egress/config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ activeMethod: before.config?.activeMethod ?? 'auto' }),
+    })
+  }
 })
 
 await check('engine requests and SSE streams are proxied', async () => {

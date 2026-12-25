@@ -42,7 +42,7 @@ eval "$(node scripts/arcode-backend.mjs env --config ./arcode-backend.json --pro
 
 ## Local engine mode with egress routing
 
-When you pass `--engine <path>` (with optional `--engine-args`), the backend spawns the local CLI server instead of proxying to a remote host. If an egress proxy is active (Cloudflare WARP, Tor, WireGuard via `wireproxy`, SSH dynamic tunnel, or a proxy pool entry), the backend injects `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` into the spawned process environment.
+When you pass `--engine <path>` (with optional `--engine-args`), the backend spawns the local CLI server instead of proxying to a remote host. The backend starts a local HTTP forward proxy on loopback and injects it as `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` into the spawned process environment (`NO_PROXY` keeps loopback direct). The relay resolves the active egress transport per connection — Cloudflare WARP, Tor, WireGuard via `wireproxy`, SSH dynamic tunnel, or a proxy pool entry — and tunnels directly when egress is off or set to `direct`. A local HTTP relay (rather than a `socks5://` value) is used because the Bun runtime rejects SOCKS proxy environment variables with `UnsupportedProxyProtocol`; resolving per connection also lets rotations and config changes affect the next request without respawning the engine.
 
 In engine mode the bridge keeps its own state under
 `~/.local/state/arcode-backend/engine.json` (override with `--state`) and

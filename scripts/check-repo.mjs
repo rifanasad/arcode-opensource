@@ -225,7 +225,7 @@ const termuxParts = [
   [termuxBridge, [
     'abliterated', 'arcode-auto-jb.json', 'MAX_AUTO_JB_CHARS = 1000000', '--config-dir',
     'recordRotation', '/egress/test-node', '/egress/clear-history', '/egress/clear-burnt',
-    '/egress/harvest', 'latencyMs',
+    '/egress/harvest', 'latencyMs', 'startLocalEgressProxy', 'Connection Established',
   ]],
   [termuxVerify, ['ELF aarch64', 'ARCODE_TERMUX_ROOT', '@androidtui/core-android', 'ARCODE_BRIDGE_URL', 'abliterated', 'quick pill rotation', 'clear-history']],
   [termuxPty, ['TtySession', 'wait_for', 'service_responds', 'start_server']],

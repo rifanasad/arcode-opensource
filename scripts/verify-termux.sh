@@ -150,6 +150,12 @@ if [ -d "$app/packaging" ] && [ -f "$app/packaging/egress-bridge.mjs" ]; then
     else
         fail 'egress bridge parity routes or rotation history missing'
     fi
+    if grep -q 'startLocalEgressProxy' "$app/packaging/egress-bridge.mjs" \
+        && grep -q 'Connection Established' "$app/packaging/egress-bridge.mjs"; then
+        pass 'egress bridge routes engine traffic through a local HTTP relay (Bun-safe)'
+    else
+        fail 'egress bridge local HTTP relay missing'
+    fi
 fi
 
 tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/arcode-termux-XXXXXX" 2>/dev/null || true)
